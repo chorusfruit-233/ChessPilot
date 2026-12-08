@@ -1,23 +1,24 @@
 # Duolingo Chess — Reverse-Engineering Map
 
-## Runtime mapping for 6.105.2 and 6.106.3
+## Runtime mapping for 6.105.2, 6.106.3 and 6.107.4
 
-ChessPilot 0.6.4 selects the bundled profiles by the base APK's DEX fingerprint.
+ChessPilot selects the bundled profiles by the base APK's DEX fingerprint.
 For a different fingerprint, `DexRemapper` uses DexKit 2.3.0 on the installed APK.
 It finds chess model classes using the labels in their `toString()` methods,
 then matches the board and session methods by type, signature and references.
 It checks the layouts used by the state and result readers before installing
 the hooks. The control screen reports the installed version and any failure.
 
-| Interface | 6.105.2 (2497) | 6.106.3 (2501) |
-|---|---|---|
-| Board setup and live state | `mz6.O(nx5)` and `mz6.J()` | `qe7.P(ca6)` and `qe7.J()` |
-| Full FEN and UCI move | `dm5.b()` and `gf6.b()` | `xx5.c()` and `kt6.d()` |
-| Committed board state and king status | `qx5.o(o2i)` and `ox5.f()` | `a82.r(k1i)` and `da6.h()` |
-| PvP result | `tr6.G(ar6, pq8)` | `o67.G(t57, l89)` |
-| Assigned color | Bot `j.e0`, PvP `tr6.L` | Bot `j.d0`, PvP `o67.L` |
-| Mini match start and result | `k25.j(bd6)` and `k25.m(…)` | `bd5.j(zq6)` and `bd5.m(…)` |
-| Promotion preview, choice and reset | `mz6.P(gf6, boolean)`, `mz6.N(Integer, Integer, Integer)`, `mz6.d0()` | `qe7.Q(kt6, boolean)`, `qe7.N(Integer, Integer, Integer)`, `qe7.g0()` |
+| Interface | 6.105.2 (2497) | 6.106.3 (2501) | 6.107.4 (2510) |
+|---|---|---|---|
+| Board setup and live state | `mz6.O(nx5)` and `mz6.J()` | `qe7.P(ca6)` and `qe7.J()` | `ze7.P(r86)` and `ze7.J()` |
+| Full FEN and UCI move | `dm5.b()` and `gf6.b()` | `xx5.c()` and `kt6.d()` | `mw5.c()` and `ps6.d()` |
+| Committed board state and king status | `qx5.o(o2i)` and `ox5.f()` | `a82.r(k1i)` and `da6.h()` | `v86.q(q9i)` and `s86.h()` |
+| PvP result | `tr6.G(ar6, pq8)` | `o67.G(t57, l89)` | `p67.E(u57, ea9)` |
+| Assigned color | Bot `j.e0`, PvP `tr6.L` | Bot `j.d0`, PvP `o67.L` | Bot `j.e0`, PvP `p67.K` |
+| Mini match start and result | `k25.j(bd6)` and `k25.m(…)` | `bd5.j(zq6)` and `bd5.m(…)` | `tb5.j(aq6)` and `tb5.m(…)` |
+| Mini session finish and clock | `le6.F()` reads `le6.z` | `ms6.F()` reads `ms6.z` | `pr6.D()` reads `pr6.y` |
+| Promotion preview, choice and reset | `mz6.P(gf6, boolean)`, `mz6.N(Integer, Integer, Integer)`, `mz6.d0()` | `qe7.Q(kt6, boolean)`, `qe7.N(Integer, Integer, Integer)`, `qe7.g0()` | `ze7.Q(ps6, boolean)`, `ze7.N(Integer, Integer, Integer)`, `ze7.g0()` |
 
 The bundled profiles in `module/src/main/assets/dex-profiles.json` were obtained
 by running the Kotlin resolver through DexKit's desktop JNI library on the
@@ -29,6 +30,10 @@ The session controller getter associates the assigned color with its live board.
 The bridge sends that assignment to the engine for turn checks. Rive uses the
 live chess state's view orientation to convert squares to touch coordinates.
 
+DexKit identifies the mini session finish handler together with the clock field
+it reads. The 6.107.4 handler reads `pr6.y`, whose type `iq6` stores the countdown
+in `j`. The profile carries the full clock field descriptor.
+
 After the current controller's game use case commits a state, ChessPilot reads
 the live board and checks `KingColorAndSpecialState` once per FEN. A `CHECKMATE`
 for the side to move ends the game and cancels queued taps before the bot match's
@@ -37,7 +42,7 @@ result callback arrives. Tap dispatch also checks the current live FEN.
 The promotion profile is optional. DexKit identifies the choice callback via
 `ChessPieceType.getRiveValue()` and `ChessHaptic.PROMOTED_PAWN`, the preview via
 the destination handler, and the reset via the native `PROMOTION_EVENT` handler.
-The choice callback reads the selected pawn's legal moves in `ox5.h` / `da6.h`.
+The choice callback reads the selected pawn's legal moves in `ox5.h`, `da6.h` or `s86.h`.
 It takes the one-based Rive row, column and piece value. After the live FEN and
 preview match, ChessPilot obtains the selected pawn's ID from the native board.
 On the legacy Rive layout, the pawn's nested `promote_trigger_q/r/b/n` input
