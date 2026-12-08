@@ -1,0 +1,35 @@
+{
+  "version_name": "0.6.9",
+  "version_code": 16,
+  "application_id": "com.chessassist",
+  "commit": "97aca32cd88d705ca0fec2163adb86e7b82f47a5",
+  "stockfish_tag": "sf_19",
+  "stockfish_commit": "edb0d9db6731067ec50ce619ff372b463bc4dd5d",
+  "nnue": {
+    "name": "nn-1a298aa575a0.nnue",
+    "sha256": "1a298aa575a085434d29027978dc36867fe9c5bcea9376654b7a8eba1e52dfc2"
+  },
+  "unsigned_apk": {
+    "name": "ChessPilot-0.6.9-unsigned.apk",
+    "sha256": "a4981eb64f4165f022e391d91c6b397fb1251ca78daee58765ffb5188ed5ac17"
+  },
+  "source_archive": {
+    "name": "ChessPilot-0.6.9-source.tar.gz",
+    "sha256": "45f709f8b1bf05b949f8edf8d5d9b9f9859d66fa4bfc4d9a8a08838622b85d55"
+  },
+  "github_actions_run": "https://github.com/chorusfruit-233/ChessPilot/actions/runs/48084857862",
+  "signing": {
+    "location": "signed after downloading the GitHub Actions artifact",
+    "certificate_sha256": "d6c77e43ba38c0455990db5d91d804e522367f6b6b538b0cdd6e3bcdbb93544f",
+    "identity": "same one-time test certificate as the ChessPilot 0.6.9 test APK",
+    "verified_schemes": [
+      "v2",
+      "v3"
+    ]
+  },
+  "published_apk": {
+    "name": "ChessPilot-0.6.9-arm64-v8a-TEST.apk",
+    "sha256": "8e93a6df77cb640b8f05faf44d585197b3f7bfddddf3a4f0f46ac6ecd7494224",
+    "size": 81985363
+  }
+}
