@@ -39,7 +39,7 @@ best-move arrows on the board, optional autoplay — on-device or PC-powered.*
 
 ## 🚀 快速上手（3 分钟）
 
-手机需要 root 和支持 **libxposed API 102** 的框架。当前适配多邻国 `6.105.2` 和 `6.106.3`（arm64），均已核对真实 APK 接口。新版的真机联动待验证。
+手机需要 root 和支持 **libxposed API 102** 的框架。当前适配多邻国 `6.105.2`、`6.106.3` 和 `6.107.4`（arm64），均已核对实际 APK 接口。6.107.4 的真机联动待验证。
 
 1. 安装最新版 **ChessPilot 合包 APK**。包名为 `com.chessassist`，包含模块、引擎和控制页。
 2. 从旧版迁移时，在框架管理器中停用原来的独立模块，再启用新的 **ChessPilot**，作用域只选**多邻国**，将多邻国结束运行后重开一次。
@@ -61,13 +61,15 @@ best-move arrows on the board, optional autoplay — on-device or PC-powered.*
 
 `0.6.8` 修复自动升变后的选子菜单。预测提前命中时，极限思考继续完成本轮预算后再走棋。
 
+`0.6.9` 适配多邻国 6.107.4。DexKit 会从短局结算处理器定位计时器字段，避免字段改名后棋盘接口初始化失败。
+
 状态页怎么读、装完没反应怎么办 → [docs/USER_GUIDE.md](docs/USER_GUIDE.md)（含故障排查对照表）。
 
 ## 🧪 适配环境
 
-适配多邻国 `com.duolingo` 的 ARM64 构建 6.105.2（2497）和 6.106.3（2501）。这两版的映射按 DEX 指纹选择。其他构建会在本机用 DexKit 查找接口，检查字段和完整方法签名后注册 Hook。匹配结果出现缺失或歧义时，控制页会显示实际版本和原因。
+适配多邻国 `com.duolingo` 的 ARM64 构建 6.105.2（2497）、6.106.3（2501）和 6.107.4（2510）。内置映射按 DEX 指纹选择。其他构建会在本机用 DexKit 查找接口，检查字段和完整方法签名后注册 Hook。匹配结果出现缺失或歧义时，控制页会显示实际版本和原因。
 
-接口定位、指纹和两版方法的对照见 [逆向笔记](docs/REVERSE_ENGINEERING.md)。DexKit 2.3.0 的源码以及 Java 接口、原生库的许可见 [对应源码](https://github.com/LuckyPray/DexKit/tree/c9cd12a14b75409bebd2f73e4dfc5ff575df3eb8)。许可文本随 APK 打包。
+接口定位、指纹和各版本方法的对照见 [逆向笔记](docs/REVERSE_ENGINEERING.md)。DexKit 2.3.0 的源码以及 Java 接口、原生库的许可见 [对应源码](https://github.com/LuckyPray/DexKit/tree/c9cd12a14b75409bebd2f73e4dfc5ff575df3eb8)。许可文本随 APK 打包。
 
 ## 🖥️ 想更强？连电脑算力（可选）
 

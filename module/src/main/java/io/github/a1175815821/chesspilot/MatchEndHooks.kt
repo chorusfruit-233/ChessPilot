@@ -8,6 +8,7 @@ internal class MatchEndHooks(
 ) {
     private val controllerGetter = table.method(loader, "sessionController")
     private val pvpColor = table.field(loader, "pvpPlayerColor")
+    private val miniSessionClock = table.miniSessionClock(loader)
 
     fun install() {
         before("botGameEnd") { chain ->
@@ -38,7 +39,7 @@ internal class MatchEndHooks(
             bridge.onGameEnd(owner, GameEnd(name(chain.getArg(1)) ?: "COMPLETED", name(chain.getArg(0))))
         }
         before("miniSessionEnd") { chain ->
-            val clock = chain.thisObject?.let { Reflect.getObjectField(it, "z") }
+            val clock = chain.thisObject?.let(miniSessionClock::get)
             val reason = if (clock != null && Reflect.getIntField(clock, "j") <= 0) "TIMEOUT" else "COMPLETED"
             bridge.onGameEnd(controllerOf(chain), GameEnd(reason), onlyIfPlaying = true)
         }

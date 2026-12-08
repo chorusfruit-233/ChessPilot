@@ -188,14 +188,23 @@ internal class DexRemapper(private val dex: DexKitBridge) {
         val miniSession = siblings.filter { type ->
             type.methods.any { it.isConstructor && MINI_TYPE in it.paramTypeNames }
         }.unique("mini match session")
-        val clock = miniSession.fields.singleOrNull { it.name == "z" }?.type
-            ?: error("mini match clock missing")
-        clock.requireFields("j" to "int")
         classes["miniSession"] = miniSession.name
-        remember("miniSessionEnd", miniSession.methods.filter { method ->
-            method.matches("void") && method.name != "onCleared" &&
-                method.usingFields.any { it.field.className == miniSession.name && it.field.name == "z" }
-        })
+        // The session's clock moved from z to y in 6.107.4. Match the live
+        // finish handler and the clock it reads together.
+        val (finish, clock) = miniSession.methods
+            .filter { it.matches("void") && it.name != "onCleared" }
+            .flatMap { method ->
+                method.usingFields.map { it.field }.distinctBy { it.descriptor }
+                    .filter { field ->
+                        field.className == miniSession.name && !Modifier.isStatic(field.modifiers) &&
+                            field.type.fields.any {
+                                it.name == "j" && it.typeName == "int" && !Modifier.isStatic(it.modifiers)
+                            }
+                    }
+                    .map { method to it }
+            }.unique("mini match finish and clock")
+        methods["miniSessionEnd"] = finish.descriptor
+        fields["miniSessionClock"] = clock.descriptor
     }
 
     private fun model(role: String, marker: String): ClassData = markedClass(marker).also {

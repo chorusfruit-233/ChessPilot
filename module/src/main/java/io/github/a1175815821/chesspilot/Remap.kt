@@ -32,6 +32,12 @@ class Remap private constructor(map: JSONObject) {
 
     fun field(loader: ClassLoader, key: String): Field = DexField(fields.getString(key)).resolve(loader)
 
+    internal fun miniSessionClock(loader: ClassLoader): Field {
+        if (fields.has("miniSessionClock")) return field(loader, "miniSessionClock")
+        // Older bundled profiles validated this field before it had a descriptor of its own.
+        return method(loader, "miniSessionEnd").declaringClass.getDeclaredField("z").apply { isAccessible = true }
+    }
+
     private fun DexMethod.resolve(loader: ClassLoader): Method {
         val actual = getMethodInstance(loader)
         check(DexMethod(actual) == this) { "$this signature changed" }

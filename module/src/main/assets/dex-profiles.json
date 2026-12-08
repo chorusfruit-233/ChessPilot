@@ -19,8 +19,8 @@
       "square": "gg5"
     },
     "fields": {
-      "botPlayerColor": "Lcom/duolingo/feature/chess/match/j;->d0:Lcom/duolingo/chess/model/ChessPlayerColor;",
       "boardUseCase": "Lqe7;->h:La82;",
+      "botPlayerColor": "Lcom/duolingo/feature/chess/match/j;->d0:Lcom/duolingo/chess/model/ChessPlayerColor;",
       "kingColor": "Lxyl;->a:Lcom/duolingo/chess/model/ChessPlayerColor;",
       "kingSpecialState": "Lxyl;->b:Lcom/duolingo/chess/model/KingSpecialState;",
       "pvpPlayerColor": "Lo67;->L:Lcom/duolingo/data/chess/match/network/ChessMatchPlayerColor;"
@@ -75,8 +75,8 @@
       "square": "h55"
     },
     "fields": {
-      "botPlayerColor": "Lcom/duolingo/feature/chess/match/j;->e0:Lcom/duolingo/chess/model/ChessPlayerColor;",
       "boardUseCase": "Lmz6;->h:Lqx5;",
+      "botPlayerColor": "Lcom/duolingo/feature/chess/match/j;->e0:Lcom/duolingo/chess/model/ChessPlayerColor;",
       "kingColor": "Lj0m;->a:Lcom/duolingo/chess/model/ChessPlayerColor;",
       "kingSpecialState": "Lj0m;->b:Lcom/duolingo/chess/model/KingSpecialState;",
       "pvpPlayerColor": "Ltr6;->L:Lcom/duolingo/data/chess/match/network/ChessMatchPlayerColor;"
@@ -109,6 +109,63 @@
       "preview": "Lmz6;->P(Lgf6;Z)V",
       "reset": "Lmz6;->d0()V",
       "selectedMoves": "Lox5;->h:Ljava/util/List;"
+    }
+  },
+  "a2af5c7b778d6005445ef18b6efb1a809443a9e53455bc65902df7774646a00d": {
+    "appVersion": "6.107.4",
+    "appVersionCode": 2510,
+    "baseSha256": "91ee3f8c72faae9004389e2b65d9bd07be8e62df30ea291bf415f0969da7261b",
+    "classes": {
+      "arrowColor": "com.duolingo.chess.model.rive.ArrowColor",
+      "arrowType": "com.duolingo.chess.model.rive.ArrowType",
+      "boardController": "ze7",
+      "botSession": "com.duolingo.feature.chess.match.j",
+      "chessFen": "mw5",
+      "chessGameState": "s86",
+      "chessSession": "oj7",
+      "miniGame": "tb5",
+      "miniSession": "pr6",
+      "move": "ps6",
+      "pvpSession": "p67",
+      "setupModel": "r86",
+      "square": "we5"
+    },
+    "fields": {
+      "boardUseCase": "Lze7;->h:Lv86;",
+      "botPlayerColor": "Lcom/duolingo/feature/chess/match/j;->e0:Lcom/duolingo/chess/model/ChessPlayerColor;",
+      "kingColor": "Le9m;->a:Lcom/duolingo/chess/model/ChessPlayerColor;",
+      "kingSpecialState": "Le9m;->b:Lcom/duolingo/chess/model/KingSpecialState;",
+      "miniSessionClock": "Lpr6;->y:Liq6;",
+      "pvpPlayerColor": "Lp67;->K:Lcom/duolingo/data/chess/match/network/ChessMatchPlayerColor;"
+    },
+    "methods": {
+      "botExit": "Lcom/duolingo/feature/chess/match/j;->M(Lcom/duolingo/data/chess/match/domain/ChessMatchClientEndCondition;)V",
+      "botGameEnd": "Lcom/duolingo/feature/chess/match/j;->G(Lcom/duolingo/feature/chess/match/j;Lcom/duolingo/data/chess/match/domain/ChessMatchEndOutcome;Ljava/lang/Integer;ZLcom/duolingo/data/chess/match/network/ChessMatchEndCondition;Lcom/duolingo/data/chess/match/domain/ChessMatchClientEndCondition;Lea9;I)Ljava/lang/Object;",
+      "clearArrows": "Lze7;->f0()V",
+      "commitBoardState": "Lv86;->q(Lq9i;)V",
+      "drawArrow": "Lze7;->k0(Lwe5;Lwe5;ZLcom/duolingo/chess/model/rive/ArrowType;ILcom/duolingo/chess/model/rive/ArrowColor;)V",
+      "fullFen": "Lmw5;->c()Ljava/lang/String;",
+      "kingState": "Ls86;->h()Le9m;",
+      "liveState": "Lze7;->J()Ls86;",
+      "miniGameEnd": "Ltb5;->m(Lcom/duolingo/data/chess/match/domain/ChessMatchEndOutcome;Lcom/duolingo/data/chess/match/network/ChessMatchEndCondition;)V",
+      "miniGameStart": "Ltb5;->j(Laq6;)V",
+      "miniSessionEnd": "Lpr6;->D()V",
+      "moveUci": "Lps6;->d()Ljava/lang/String;",
+      "pvpGameEnd": "Lp67;->E(Lu57;Lea9;)Ljava/lang/Object;",
+      "sessionCleared": "Loj7;->onCleared()V",
+      "sessionController": "Loj7;->k()Lze7;",
+      "setupBoard": "Lze7;->P(Lr86;)V"
+    },
+    "promotion": {
+      "choose": "Lze7;->N(Ljava/lang/Integer;Ljava/lang/Integer;Ljava/lang/Integer;)V",
+      "dbPieceIndices": "Lve7;->a:Ljava/util/Map;",
+      "moveFrom": "Lps6;->a:Lwe5;",
+      "parseMove": "Ls86;->m(Ljava/lang/String;)Lps6;",
+      "pieceAt": "Ls86;->k(Lwe5;)Lfv6;",
+      "pieceId": "Lfv6;->a:Ljava/lang/String;",
+      "preview": "Lze7;->Q(Lps6;Z)V",
+      "reset": "Lze7;->g0()V",
+      "selectedMoves": "Ls86;->h:Ljava/util/List;"
     }
   }
 }
