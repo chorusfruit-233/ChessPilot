@@ -10,7 +10,8 @@ import io.github.a1175815821.chesspilot.MatchClocks
 internal object DrawPolicy {
     fun choose(
         fen: String, moves: List<String>, user: String?, clocks: MatchClocks?, best: BestMove,
-        now: () -> Long, recentFens: List<String> = emptyList(), search: (List<String>, Long) -> BestMove?,
+        now: () -> Long, recentFens: List<String> = emptyList(), position: CheckedPosition? = null,
+        search: (List<String>, Long) -> BestMove?,
     ): BestMove {
         val turn = fen.substringAfter(' ').substringBefore(' ')
         if (user == null || user != turn || best.uci == "(none)" || best.isMate) return best
@@ -29,9 +30,14 @@ internal object DrawPolicy {
         }
         if (lead() <= 0) return best
         val alternatives = try {
-            val board = position(fen, moves, recentFens)
-            val legal = board.legalMoves()
-            val selected = legal.find { it.toString() == best.uci } ?: return best
+            val current = position?.takeIf { it.fen == fen } ?: run {
+                val checked = CheckedPosition(fen, PositionRules.load(fen) ?: return best)
+                GameHistory().record(checked, moves, recentFens)
+                checked
+            }
+            val board = current.board
+            val legal = current.legal.values
+            val selected = current.legal[best.uci] ?: return best
             if (legal.size < 2 || !board.drawRisk(selected)) return best
             legal.filter { it != selected && !board.drawRisk(it) }.map { it.toString() }
         } catch (_: RuntimeException) {
@@ -48,48 +54,17 @@ internal object DrawPolicy {
         return alternative
     }
 
-    private fun position(fen: String, moves: List<String>, recentFens: List<String>): Board {
-        val board = Board().apply { loadFromFen(fen) }
-        // A FEN sometimes arrives before the corresponding move list. Only
-        // attach repetition history if every move is legal and reaches this board.
-        if (board.halfMoveCounter < 3) return board
-        if (moves.isNotEmpty()) {
-            val replay = Board()
-            val valid = moves.all { uci ->
-                val move = replay.legalMoves().find { it.toString() == uci } ?: return@all false
-                replay.doMove(move)
-            }
-            if (valid && PonderSession.samePosition(replay.fen, fen)) return replay
-        }
-
-        // Custom starts and FEN-only lessons: use only consecutive positions
-        // from this game, stopping on a missing ply, reset or board rewind.
-        if (recentFens.size >= 3) {
-            val prior = Board()
-            val ply = board.moveCounter * 2 + board.sideToMove.ordinal
-            for (previous in recentFens.asReversed().take(board.halfMoveCounter)) {
-                prior.loadFromFen(previous)
-                val distance = board.history.size
-                if (prior.halfMoveCounter != board.halfMoveCounter - distance ||
-                    prior.moveCounter * 2 + prior.sideToMove.ordinal != ply - distance
-                ) break
-                board.history.addFirst(prior.zobristKey)
-            }
-        }
-        return board
-    }
-
     private fun Board.drawRisk(move: Move): Boolean {
         check(doMove(move))
         try {
             val replies = legalMoves()
             if (replies.isEmpty()) return !isKingAttacked // Checkmate overrides the move counter.
             if (halfMoveCounter >= 100 || deadMaterial() || isRepetition(2)) return true
-            // Avoid allowing an immediate third occurrence on the opponent's turn.
-            if (halfMoveCounter < 7 || history.size < 8) return false
+            // Avoid allowing the opponent an immediate threefold or fifty-move claim.
+            if (halfMoveCounter < 99 && (halfMoveCounter < 7 || history.size < 8)) return false
             return replies.any { reply ->
                 check(doMove(reply))
-                try { isRepetition() } finally { undoMove() }
+                try { halfMoveCounter >= 100 || isRepetition() } finally { undoMove() }
             }
         } finally {
             undoMove()

@@ -16,7 +16,7 @@ import org.json.JSONObject
  * replies in order. Other threads may wake or close it, but never touch UCI
  * state or send an unscoped stop against a subsequent search.
  */
-class RemoteEngineClient : EngineClient {
+internal class RemoteEngineClient : EngineClient {
     private val owner = Any()
     private val connection = AtomicReference<Socket?>()
     private val activePonder = AtomicReference<AtomicBoolean?>()
@@ -102,16 +102,17 @@ class RemoteEngineClient : EngineClient {
 
     override fun analyse(
         fen: String, movetimeMs: Long, depth: Int, searchMoves: List<String>, cancelled: AtomicBoolean,
-    ) = search(fen, movetimeMs, depth, searchMoves, null, cancelled, null)
+        history: PlayedLine?,
+    ) = search(fen, movetimeMs, depth, searchMoves, null, cancelled, history, null)
 
     override fun ponder(
         fen: String, ponderMove: String, movetimeMs: Long, depth: Int, stopFlag: AtomicBoolean,
-        onUpdate: (BestMove) -> Unit,
-    ) = search(fen, movetimeMs, depth, emptyList(), ponderMove, stopFlag, onUpdate)
+        history: PlayedLine?, onUpdate: (BestMove) -> Unit,
+    ) = search(fen, movetimeMs, depth, emptyList(), ponderMove, stopFlag, history, onUpdate)
 
     private fun search(
         fen: String, movetimeMs: Long, depth: Int, moves: List<String>, prediction: String?,
-        cancelled: AtomicBoolean, update: ((BestMove) -> Unit)?,
+        cancelled: AtomicBoolean, history: PlayedLine?, update: ((BestMove) -> Unit)?,
     ): BestMove? = synchronized(owner) {
         val stream = replies ?: return null
         if (!isRunning() || cancelled.get() || !validSearch(fen, movetimeMs, depth, moves, prediction)) return null
@@ -124,6 +125,10 @@ class RemoteEngineClient : EngineClient {
                 put("fen", fen)
                 put("movetimeMs", movetimeMs)
                 put("depth", depth)
+                if (protocol >= 2 && history?.fen == fen) {
+                    put("historyFen", history.root)
+                    put("historyMoves", JSONArray(history.moves))
+                }
                 if (moves.isNotEmpty()) put("searchMoves", JSONArray(moves))
                 if (prediction != null) {
                     put("ponderMove", prediction)

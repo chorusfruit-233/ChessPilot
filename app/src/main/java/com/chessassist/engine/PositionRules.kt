@@ -67,7 +67,8 @@ internal object PositionRules {
 /** Worker-confined snapshot. Validate every transport's answer against the
  * actual board, including prepared replies and underpromotions. */
 internal class CheckedPosition(val fen: String, val board: Board) {
-    private val legal = board.legalMoves().associateBy { it.toString() }
+    val legal = board.legalMoves().associateBy { it.toString() }
+    var line: PlayedLine? = null
     val terminal get() = legal.isEmpty()
 
     fun after(uci: String): String? {

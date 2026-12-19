@@ -84,6 +84,14 @@ class RemoteProtocolTest {
                         assertTrue(client.isRunning())
                     }
                     assertNotNull(client.analyse(target, 120, 0))
+                    val sequence = listOf("g1f3", "b8c6", "f3g1", "c6b8")
+                    val repeated = target.replace("0 2", "4 4")
+                    val history = PlayedLine(target, sequence, repeated)
+                    assertEquals(repeated, client.analyse(repeated, 1, 4, history = history)?.positionFen)
+                    val reply = client.ponder(repeated, "g1f3", 1, 5, AtomicBoolean(), history) {}
+                    assertEquals(5, reply?.depth)
+                    assertEquals(CheckedPosition(repeated, PositionRules.load(repeated)!!).after("g1f3"),
+                        reply?.positionFen)
                     assertFalse(client.reconnectAfterCancel)
                 }
                 assertTrue("Server did not reap Stockfish", pc.waitFor(4, TimeUnit.SECONDS))

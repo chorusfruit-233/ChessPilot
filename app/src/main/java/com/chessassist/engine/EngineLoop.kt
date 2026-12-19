@@ -279,10 +279,11 @@ object EngineLoop {
         pushPonderGuessOrClear(position, fen, prediction.takeIf { target != null })
         if (target == null) return
         val session = PonderSession(fen, prediction, position.moves, limits, engine = engine, expectedFen = target)
+        val line = board.line
         val thread = Thread({
             try {
                 val result = engine.ponder(
-                    fen, prediction, limits.movetimeMs, limits.depth, session.stopFlag, session::update,
+                    fen, prediction, limits.movetimeMs, limits.depth, session.stopFlag, line, session::update,
                 )
                 if (result != null) session.complete(result)
             } catch (e: Exception) {
@@ -729,7 +730,7 @@ object EngineLoop {
     /** A new board supersedes in-flight work. The owner must drain its
      * response before returning, even if the same FEN comes back meanwhile. */
     private fun analyse(
-        position: Position, engine: EngineClient, gen: Long, budget: Long,
+        position: Position, board: CheckedPosition, engine: EngineClient, gen: Long, budget: Long,
         depth: Int = 0, allowed: List<String> = emptyList(),
     ): BestMove? {
         val request = Analysis(engine)
@@ -739,7 +740,7 @@ object EngineLoop {
             if (allowed.isEmpty()) OverlayManager.showThinking(BridgeSettings.autoPlayEnabled && position.user != null)
         }
         return try {
-            engine.analyse(requireNotNull(position.fen), budget, depth, allowed, request.cancelled)
+            engine.analyse(board.fen, budget, depth, allowed, request.cancelled, board.line)
                 ?.takeUnless { request.cancelled.get() }
         } finally {
             synchronized(pendingLock) {
@@ -748,17 +749,17 @@ object EngineLoop {
         }
     }
 
-    private fun preferContinuation(position: Position, best: BestMove, generation: Long): BestMove {
+    private fun preferContinuation(position: Position, board: CheckedPosition, best: BestMove, generation: Long): BestMove {
         val snapshot = pending
         val fen = position.fen ?: return best
         val engine = client ?: return best
         if (!isPlayable(position) || generation != workerGen) return best
         val chosen = DrawPolicy.choose(
             fen, snapshot.moves, position.user, snapshot.clocks, best, android.os.SystemClock::elapsedRealtime,
-            snapshot.recentFens,
+            snapshot.recentFens, board,
         ) { allowed, budget ->
             try {
-                analyse(position, engine, generation, budget, allowed = allowed)
+                analyse(position, board, engine, generation, budget, allowed = allowed)?.takeIf(board::accepts)
             } catch (e: Exception) {
                 Log.w(TAG, "Alternative search failed", e)
                 null
@@ -998,6 +999,7 @@ object EngineLoop {
         var lastAnalysedUser: String? = null
         var prevFen: String? = null
         var validated: CheckedPosition? = null
+        var history = GameHistory()
         var previousGameId: String? = null
         var lastSkippedFen: String? = null
         var lastWaitingDetail: String? = null
@@ -1020,6 +1022,8 @@ object EngineLoop {
                 // mini matches that start from a custom position.
                 val legacyStart = gameId == null && fen == STARTPOS_FEN && prevFen != STARTPOS_FEN
                 if (gameId != previousGameId || legacyStart) {
+                    validated = null
+                    history = GameHistory()
                     lastAnalysedFen = null
                     lastAnalysedUser = null
                     lastSkippedFen = null
@@ -1084,6 +1088,7 @@ object EngineLoop {
                     continue
                 }
                 currentFen = fen
+                history.record(board, position.moves, position.recentFens)
 
                 val stm = turn
                 // Only analyse when it's the user's move (their decision is what we assist).
@@ -1146,7 +1151,7 @@ object EngineLoop {
                             ensurePonderStopped(gen)
                             continue
                         }
-                        val chosen = preferContinuation(position, handoff.best, gen)
+                        val chosen = preferContinuation(position, board, handoff.best, gen)
                         synchronized(pendingLock) {
                             if (!isStale() && isPlayable(position) && ponderSession === session &&
                                 BridgeSettings.ponderEnabled && session.limits == BridgeSettings.ponderLimits &&
@@ -1172,7 +1177,7 @@ object EngineLoop {
                 if (client !== engine || !engine.isRunning()) continue
                 val mt = if (engine is RemoteEngineClient) BridgeSettings.remoteMovetimeMs else BridgeSettings.movetimeMs
                 val dp = if (engine is RemoteEngineClient) BridgeSettings.remoteDepth else BridgeSettings.searchDepth
-                val best = analyse(position, engine, gen, mt, dp)?.takeIf(board::accepts)
+                val best = analyse(position, board, engine, gen, mt, dp)?.takeIf(board::accepts)
                 lastLoopAt = System.currentTimeMillis()
                 // Stale generation waking from a blocking analyse: never publish —
                 // the current worker already owns this position (or a newer one).
@@ -1185,7 +1190,7 @@ object EngineLoop {
                             "for ${mt}ms budget (uci=${best.uci})")
                         note("分析深度异常：${mt}ms 只搜到深度${best.depth}（${best.uci}），结果仍采用")
                     }
-                    val chosen = preferContinuation(position, best, gen)
+                    val chosen = preferContinuation(position, board, best, gen)
                     synchronized(pendingLock) {
                         if (!isStale() && isPlayable(position) && client === engine) {
                             lastAnalysedFen = fen

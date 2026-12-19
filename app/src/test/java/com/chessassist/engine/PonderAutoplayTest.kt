@@ -858,6 +858,7 @@ class PonderAutoplayTest {
         override fun stop() { live = false; onStopEngine?.invoke() }
         override fun analyse(
             fen: String, movetimeMs: Long, depth: Int, searchMoves: List<String>, cancelled: AtomicBoolean,
+            history: PlayedLine?,
         ): BestMove {
             currentFlag = cancelled
             analyses.incrementAndGet()
@@ -869,7 +870,7 @@ class PonderAutoplayTest {
             return analysisResult
         }
         override fun ponder(fen: String, ponderMove: String, movetimeMs: Long, depth: Int,
-                            stopFlag: AtomicBoolean, onUpdate: (BestMove) -> Unit): BestMove? {
+                            stopFlag: AtomicBoolean, history: PlayedLine?, onUpdate: (BestMove) -> Unit): BestMove? {
             ponders.incrementAndGet()
             ponderRequests.add(PonderLimits(movetimeMs, depth))
             onPonder?.invoke(stopFlag, onUpdate)

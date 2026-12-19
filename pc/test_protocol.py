@@ -39,6 +39,16 @@ class ProtocolTests(unittest.TestCase):
             self.assertEqual("error", eng.ponder(5, OPENING, invalid)["t"])
         self.assertIsNone(eng.proc)
 
+    def test_history_is_bounded_and_cannot_add_commands_or_mismatch_counters(self):
+        fen = OPENING.replace("0 1", "4 3")
+        moves = ["g1f3", "g8f6", "f3g1", "f6g8"]
+        self.assertEqual("position fen " + OPENING + " moves " + " ".join(moves),
+                         pc.position_command(fen, OPENING, moves))
+        for invalid in (moves[:2], [None], "x", moves * 30, moves[:3] + ["f6g8\nquit"]):
+            self.assertIsNone(pc.position_command(fen, OPENING, invalid))
+        self.assertIsNone(pc.position_command(fen, OPENING + "\nstop", moves))
+        self.assertIsNone(pc.position_command(fen.replace("4 3", "4 4"), OPENING, moves))
+
     def test_only_exact_matching_scores_reach_the_result(self):
         search = pc.Search(5, False, 1, None, None)
         search.consume("info depth 5 score cp 23 nodes 10 nps 1000 time 10 pv a2a3 h7h6")

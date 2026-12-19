@@ -101,5 +101,11 @@ class DrawPolicyTest {
             pawn
         })
         assertSame(rook, choose(null, emptyList(), rook, "w", limit.replace("P7", "8")))
+        // The opponent could claim fifty moves immediately after a quiet rook move.
+        assertSame(pawn, choose(null, emptyList(), rook, "w", limit.replace("99 50", "98 50")) { legal, _ ->
+            // Rg7 forces Kxg7, a capture which also resets the counter.
+            assertEquals(setOf("a2a3", "a2a4", "g1g7"), legal.toSet())
+            pawn
+        })
     }
 }

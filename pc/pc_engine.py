@@ -166,6 +166,24 @@ def valid_position(fen):
     return True
 
 
+def position_command(fen, root=None, moves=None):
+    """The phone supplies only a verified reversible suffix. Check the UCI
+    grammar, ply counters and bounds here before handing the line to Stockfish."""
+    if root is None and moves is None:
+        return "position fen " + fen
+    if not (valid_position(root) and isinstance(moves, list) and 1 <= len(moves) <= 100 and
+            all(valid_move(m) for m in moves)):
+        return None
+    start, current = root.split(), fen.split()
+
+    def ply(fields):
+        return int(fields[5]) * 2 + (fields[1] == "b")
+
+    if int(start[4]) + len(moves) != int(current[4]) or ply(start) + len(moves) != ply(current):
+        return None
+    return "position fen " + root + " moves " + " ".join(moves)
+
+
 class Search:
     """All output until the next bestmove belongs to this request alone."""
 
@@ -194,7 +212,7 @@ class Search:
             return
         if self.cancelled:
             return
-        if self.ponder and line.startswith("Fen: "):
+        if line.startswith("Fen: "):
             self.fen = line[5:].strip()
             return
         if not line.startswith("info depth ") or (self.ponder and self.fen is None):
@@ -236,7 +254,7 @@ class Search:
                            **pv)
         prediction = words[3] if len(words) > 3 and words[2] == "ponder" and valid_move(words[3]) else None
         self.result.update(t="result", id=self.rid, uci="(none)" if terminal else move, ponder=prediction)
-        if self.ponder:
+        if self.fen:
             self.result["fen"] = self.fen
 
 
@@ -367,7 +385,7 @@ class Engine:
             self.current = None
 
     def _launch(self, rid, fen, movetime_ms, depth, *, prediction=None, bounded=True,
-                search_moves=None, update=None, complete=None):
+                search_moves=None, update=None, complete=None, root=None, moves=None):
         if not valid_position(fen):
             return error(rid, "invalid position")
         if type(movetime_ms) is not int or not 0 <= movetime_ms <= MAX_MOVETIME:
@@ -380,6 +398,9 @@ class Engine:
             return error(rid, "invalid searchMoves")
         if prediction is not None and not valid_move(prediction):
             return error(rid, "invalid ponderMove")
+        position = position_command(fen, root, moves)
+        if position is None:
+            return error(rid, "invalid position history")
         use_mt = movetime_ms or self.movetime_ms
         use_d = depth or (0 if movetime_ms else self.depth)
         go = "go" if bounded else "go ponder"
@@ -393,11 +414,11 @@ class Engine:
                 self.start()
             job = self.current = Search(rid, prediction is not None, budget, update, complete)
             try:
-                if prediction is None:
-                    self._send(f"position fen {fen}")
-                else:
+                if prediction is not None:
                     self.ponder_event = job.done
-                    self._send(f"position fen {fen} moves {prediction}")
+                    position += (" " if moves else " moves ") + prediction
+                self._send(position)
+                if moves or prediction is not None:
                     self._send("d")
                 self._send(go)
             except (OSError, ValueError):
@@ -405,8 +426,10 @@ class Engine:
                 return error(rid, "engine write failed")
             return job
 
-    def analyse(self, req_id, fen, movetime_ms=0, depth=0, disconnected=None, search_moves=None, complete=None):
-        job = self._launch(req_id, fen, movetime_ms, depth, search_moves=search_moves, complete=complete)
+    def analyse(self, req_id, fen, movetime_ms=0, depth=0, disconnected=None, search_moves=None,
+                complete=None, root=None, moves=None):
+        job = self._launch(req_id, fen, movetime_ms, depth, search_moves=search_moves, complete=complete,
+                           root=root, moves=moves)
         if isinstance(job, dict):
             return job
         if complete:
@@ -423,11 +446,11 @@ class Engine:
         return job.result or error(req_id, "cancelled")
 
     def ponder(self, req_id, fen, ponder_move, movetime_ms=0, depth=0, on_update=None,
-               bounded=False, complete=None):
+               bounded=False, complete=None, root=None, moves=None):
         if not valid_move(ponder_move):
             return error(req_id, "invalid ponderMove")
         job = self._launch(req_id, fen, movetime_ms, depth, prediction=ponder_move, bounded=bounded,
-                           update=on_update, complete=complete)
+                           update=on_update, complete=complete, root=root, moves=moves)
         return job if isinstance(job, dict) else None
 
     def ponderhit(self, req_id):
@@ -504,7 +527,7 @@ def handle_conn(conn, addr, engine):
             if kind == "analyse":
                 result = engine.analyse(rid, obj.get("fen"), obj.get("movetimeMs", 0),
                                         obj.get("depth", 0), search_moves=obj.get("searchMoves"),
-                                        complete=respond)
+                                        complete=respond, root=obj.get("historyFen"), moves=obj.get("historyMoves"))
             elif kind == "ponder":
                 bounded = obj.get("bounded") is True
                 result = engine.ponder(
@@ -512,6 +535,7 @@ def handle_conn(conn, addr, engine):
                     obj.get("movetimeMs", 0), obj.get("depth", 0),
                     on_update=respond, bounded=bounded,
                     complete=respond if bounded and obj.get("autoResult") is True else None,
+                    root=obj.get("historyFen"), moves=obj.get("historyMoves"),
                 )
             elif kind == "ponderhit":
                 result = engine.ponderhit(rid)

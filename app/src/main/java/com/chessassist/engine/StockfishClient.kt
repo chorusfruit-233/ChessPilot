@@ -11,7 +11,7 @@ import java.util.concurrent.atomic.AtomicReference
  * the UCI stream until its bestmove, even on cancellation. If the stream cannot
  * be drained, discard the process before allowing another search.
  */
-class StockfishClient internal constructor(
+internal class StockfishClient(
     private val binary: File,
     private val resources: () -> LocalResources,
     private val timeoutMs: Long = 15_000L,
@@ -91,16 +91,17 @@ class StockfishClient internal constructor(
 
     override fun analyse(
         fen: String, movetimeMs: Long, depth: Int, searchMoves: List<String>, cancelled: AtomicBoolean,
-    ) = search(fen, movetimeMs, depth, searchMoves, null, cancelled, null)
+        history: PlayedLine?,
+    ) = search(fen, movetimeMs, depth, searchMoves, null, cancelled, history, null)
 
     override fun ponder(
         fen: String, ponderMove: String, movetimeMs: Long, depth: Int,
-        stopFlag: AtomicBoolean, onUpdate: (BestMove) -> Unit,
-    ) = search(fen, movetimeMs, depth, emptyList(), ponderMove, stopFlag, onUpdate)
+        stopFlag: AtomicBoolean, history: PlayedLine?, onUpdate: (BestMove) -> Unit,
+    ) = search(fen, movetimeMs, depth, emptyList(), ponderMove, stopFlag, history, onUpdate)
 
     private fun search(
         fen: String, movetimeMs: Long, depth: Int, moves: List<String>, prediction: String?,
-        cancelled: AtomicBoolean, onUpdate: ((BestMove) -> Unit)?,
+        cancelled: AtomicBoolean, history: PlayedLine?, onUpdate: ((BestMove) -> Unit)?,
     ): BestMove? = synchronized(owner) {
         val process = current.get() ?: return null
         if (cancelled.get() || !process.alive || !validSearch(fen, movetimeMs, depth, moves, prediction)) return null
@@ -109,12 +110,14 @@ class StockfishClient internal constructor(
             configure(process, first = false)
             if (cancelled.get()) return null
             val go = if (depth > 0) "go depth $depth" else "go movetime $movetimeMs"
+            val position = history?.takeIf { it.fen == fen }?.uci(prediction)
+                ?: if (prediction == null) "position fen $fen" else "position fen $fen moves $prediction"
             if (prediction != null) {
                 // Ask Stockfish for the exact target, including usable en-passant rights.
-                process.send("position fen $fen moves $prediction", "d", go)
+                process.send(position, "d", go)
             } else {
                 val command = if (moves.isEmpty()) go else "$go searchmoves ${moves.joinToString(" ")}"
-                process.send("position fen $fen", command)
+                process.send(position, command)
             }
             val budget = if (depth > 0) PonderSession.SEARCH_TIMEOUT_MS else movetimeMs + timeoutMs
             consume(process, fen, budget, cancelled, onUpdate)
