@@ -112,28 +112,22 @@ internal class PonderSession(
         const val SEARCH_TIMEOUT_MS = 180_000L
         private const val RESULT_GRACE_MS = 10_000L
 
-        /** Stockfish omits en-passant targets that no adjacent pawn can use. */
+        /** FEN writers disagree on whether to include a double-push target.
+         * Stockfish drops it if every capturing pawn is pinned, too. Only that
+         * field may differ and no legal capture can be lost in normalization. */
         internal fun samePosition(a: String, b: String): Boolean {
-            if (a == b && a.count { it == ' ' } == 5 && a.count { it == '/' } == 7) return true
-            fun key(fen: String): List<String>? {
-                val parts = fen.trim().split(Regex("\\s+")).toMutableList()
-                if (parts.size != 6) return null
-                val rows = parts[0].split('/')
-                if (rows.size != 8) return null
-                val ep = parts[3]
-                if (ep.matches(Regex("[a-h][36]"))) {
-                    val file = ep[0] - 'a'
-                    val sourceRank = (ep[1] - '0') + if (parts[1] == "w") -1 else 1
-                    val row = rows[8 - sourceRank].flatMap { ch ->
-                        if (ch in '1'..'8') List(ch - '0') { '.' } else listOf(ch)
-                    }
-                    val pawn = if (parts[1] == "w") 'P' else 'p'
-                    if (row.getOrNull(file - 1) != pawn && row.getOrNull(file + 1) != pawn) parts[3] = "-"
-                }
-                return parts
+            if (a == b) return a.count { it == ' ' } == 5 && a.count { it == '/' } == 7
+            val left = a.split(' ')
+            val right = b.split(' ')
+            if (left.size != 6 || right.size != 6 ||
+                left.indices.any { it != 3 && left[it] != right[it] }) return false
+            val withTarget = when {
+                left[3] == "-" -> b
+                right[3] == "-" -> a
+                else -> return false
             }
-            val first = key(a) ?: return false
-            return first == key(b)
+            val board = PositionRules.load(withTarget) ?: return false
+            return board.enPassantTarget == com.github.bhlangonijr.chesslib.Square.NONE
         }
     }
 }

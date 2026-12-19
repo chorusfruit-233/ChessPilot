@@ -1,8 +1,6 @@
 package com.chessassist.engine
 
-import com.github.bhlangonijr.chesslib.Bitboard
 import com.github.bhlangonijr.chesslib.Board
-import com.github.bhlangonijr.chesslib.Piece
 import com.github.bhlangonijr.chesslib.move.Move
 import io.github.a1175815821.chesspilot.MatchClocks
 
@@ -69,16 +67,5 @@ internal object DrawPolicy {
         } finally {
             undoMove()
         }
-    }
-
-    /** Two knights, or a minor on each side, can still allow mate. */
-    private fun Board.deadMaterial(): Boolean {
-        val nonKings = bitboard xor getBitboard(Piece.WHITE_KING) xor getBitboard(Piece.BLACK_KING)
-        val bishops = getBitboard(Piece.WHITE_BISHOP) or getBitboard(Piece.BLACK_BISHOP)
-        if (nonKings == bishops) {
-            return bishops and Bitboard.lightSquares == 0L || bishops and Bitboard.darkSquares == 0L
-        }
-        val knights = getBitboard(Piece.WHITE_KNIGHT) or getBitboard(Piece.BLACK_KNIGHT)
-        return nonKings == knights && knights.countOneBits() == 1
     }
 }

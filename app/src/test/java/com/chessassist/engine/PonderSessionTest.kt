@@ -64,6 +64,18 @@ class PonderSessionTest {
             "4k3/8/8/3pP3/8/8/8/4K3 w - - 0 2"))
     }
 
+    @Test fun pinnedEnPassantCapturesAreNotPartOfThePosition() {
+        val noCapture = "k3r3/8/8/3pP3/8/8/8/4K3 w - d6 0 2"
+        val canonical = noCapture.replace(" d6 ", " - ")
+        assertTrue(PonderSession.samePosition(noCapture, canonical))
+        assertTrue(PonderSession.samePosition(canonical, noCapture))
+        // The c5 pawn can still capture, even though the e5 pawn is pinned.
+        val twoPawns = "k3r3/8/8/2PpP3/8/8/8/4K3 w - d6 0 2"
+        assertFalse(PonderSession.samePosition(twoPawns, twoPawns.replace(" d6 ", " - ")))
+        assertFalse(PonderSession.samePosition(noCapture, canonical.replace("0 2", "2 3")))
+        assertFalse(PonderSession.samePosition(noCapture, noCapture.replace(" d6 ", " f6 ")))
+    }
+
     @Test fun lessonWithoutHistoryMustMatchEngineTarget() {
         val job = session()
         job.update(prepared())

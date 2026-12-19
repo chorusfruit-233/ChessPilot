@@ -1060,17 +1060,22 @@ object EngineLoop {
                     changes.awaitChange(revision)
                     continue
                 }
-                if (board.terminal) {
+                // Five identical positions require at least 16 reversible
+                // plies. Verify the line before starting an engine in that case.
+                if (board.board.halfMoveCounter >= 16) {
+                    val remaining = settleRemaining(position, fen)
+                    if (remaining > 0) {
+                        changes.awaitChange(revision, remaining)
+                        continue
+                    }
+                    history.record(board, moves, position.recentFens)
+                }
+                val end = board.automaticEnd(user)
+                if (end != null) {
                     val remaining = settleRemaining(position, fen)
                     if (remaining > 0) {
                         changes.awaitChange(revision, remaining)
                     } else if (!isStale() && isPlayable(position)) {
-                        val end = if (!board.board.isKingAttacked) GameEnd("STALEMATE", "DRAW")
-                        else GameEnd("CHECKMATE", when (user) {
-                            null -> null
-                            turn -> "LOSS"
-                            else -> "WIN"
-                        })
                         receivePosition(position.copy(end = end), fromEngine = true)
                     }
                     continue

@@ -1,6 +1,9 @@
 package com.chessassist.engine
 
+import com.github.bhlangonijr.chesslib.Bitboard
 import com.github.bhlangonijr.chesslib.Board
+import com.github.bhlangonijr.chesslib.Piece
+import io.github.a1175815821.chesspilot.GameEnd
 
 /** Strict standard-chess inputs. Stockfish 19 exits on a malformed position. */
 internal object PositionRules {
@@ -69,7 +72,21 @@ internal object PositionRules {
 internal class CheckedPosition(val fen: String, val board: Board) {
     val legal = board.legalMoves().associateBy { it.toString() }
     var line: PlayedLine? = null
-    val terminal get() = legal.isEmpty()
+
+    /** Automatic FIDE endings only. Threefold and 50 moves are claimable,
+     * so wait for a host result in those cases. Mate takes precedence. */
+    fun automaticEnd(user: String?): GameEnd? = when {
+        legal.isEmpty() && board.isKingAttacked -> GameEnd("CHECKMATE", when (user) {
+            null -> null
+            fen.substringAfter(' ').take(1) -> "LOSS"
+            else -> "WIN"
+        })
+        legal.isEmpty() -> GameEnd("STALEMATE", "DRAW")
+        board.deadMaterial() -> GameEnd("INSUFFICIENT_MATERIAL", "DRAW")
+        board.halfMoveCounter >= 150 -> GameEnd("SEVENTY_FIVE_MOVES", "DRAW")
+        board.history.size >= 17 && board.isRepetition(5) -> GameEnd("REPETITION", "DRAW")
+        else -> null
+    }
 
     fun after(uci: String): String? {
         val move = legal[uci] ?: return null
@@ -90,4 +107,15 @@ internal fun validSearch(
     val legal = board.legalMoves().mapTo(HashSet()) { it.toString() }
     if (prediction != null) return prediction in legal && moves.isEmpty()
     return moves.size <= legal.size && moves.all { legal.remove(it) }
+}
+
+/** Two knights, or a minor on each side, can still allow mate. */
+internal fun Board.deadMaterial(): Boolean {
+    val nonKings = bitboard xor getBitboard(Piece.WHITE_KING) xor getBitboard(Piece.BLACK_KING)
+    val bishops = getBitboard(Piece.WHITE_BISHOP) or getBitboard(Piece.BLACK_BISHOP)
+    if (nonKings == bishops) {
+        return bishops and Bitboard.lightSquares == 0L || bishops and Bitboard.darkSquares == 0L
+    }
+    val knights = getBitboard(Piece.WHITE_KNIGHT) or getBitboard(Piece.BLACK_KNIGHT)
+    return nonKings == knights && knights.countOneBits() == 1
 }
