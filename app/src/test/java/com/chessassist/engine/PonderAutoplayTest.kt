@@ -453,6 +453,81 @@ class PonderAutoplayTest {
         assertTrue(get<Boolean>(EngineLoop, "lastResultFromPonder"))
     }
 
+    private val cycleFen = "rnbqkb1r/pppppppp/5n2/8/8/8/PPPPPPPP/RNBQKBNR b KQkq - 3 2"
+    private val cycle = listOf("g1f3", "g8f6", "f3g1")
+    private fun deliverCycle(blackMs: Int) {
+        deliver(JSONObject().put("t", "position").put("fen", cycleFen).put("user", "b")
+            .put("moves", cycle.joinToString(" ")).put("whiteMs", 6000)
+            .put("blackMs", blackMs).put("clockAt", 0))
+    }
+
+    private class Clock(@JvmField val b: Lazy<Int>)
+    private class Timers {
+        @JvmField val a = com.duolingo.data.chess.pvp.domain.ChessPvpMatchStartData()
+        @JvmField val i = lazy { Clock(lazy { 6000 }) }
+        @JvmField val j = lazy { Clock(lazy { 9000 }) }
+    }
+    private class Session(@JvmField val renamed: Timers)
+
+    @Test fun pvpClockPairFollowsTheControllerAcrossReloadOnly() {
+        val owner = Any()
+        val board = StateBridge()
+        val session = Session(Timers())
+        board.onPlayerColor(owner, NativeColor.BLACK, session)
+        board.onBoardSetup(owner, model = NativeSetup(cycleFen, emptyList(), true))
+        val snapshot = get<JSONObject>(BridgeClient, "lastSnapshot")
+        assertEquals(6000, snapshot.getInt("whiteMs"))
+        assertEquals(9000, snapshot.getInt("blackMs"))
+        assertTrue(snapshot.has("clockAt"))
+        val saved = HashMap<String, Any>()
+        board.saveForReload(saved)
+        val restored = StateBridge()
+        restored.restoreAfterReload(saved, owner)
+        assertEquals(9000, get<JSONObject>(BridgeClient, "lastSnapshot").getInt("blackMs"))
+        val other = Any()
+        restored.onBoardSetup(other, model = NativeSetup(cycleFen, emptyList(), true))
+        assertFalse(get<JSONObject>(BridgeClient, "lastSnapshot").has("clockAt"))
+        restored.onPlayerColor(other, NativeColor.BLACK, Any())
+        assertEquals(-1, get<JSONObject>(BridgeClient, "lastSnapshot").getInt("clockAt"))
+    }
+
+    @Test fun timedBlackAvoidsRepetitionInNormalAutoplay() {
+        main.analysisResult = BestMove("f6g8", null, 0)
+        main.alternative = BestMove("d7d5", null, 20)
+        deliverCycle(9000)
+        startWorker()
+        val command = waitForCommand()
+        assertEquals("d7d5", command.getString("move"))
+        assertEquals("1", command.getString("autoplay"))
+        assertEquals(2, main.analyses.get())
+        assertFalse("f6g8" in main.restricted)
+        assertTrue("d7d5" in main.restricted)
+    }
+
+    @Test fun clockDeficitKeepsTheMainResultWithoutAnExtraSearch() {
+        main.analysisResult = BestMove("f6g8", null, 0)
+        deliverCycle(4000)
+        startWorker()
+        assertEquals("f6g8", waitForCommand().getString("move"))
+        assertEquals(1, main.analyses.get())
+    }
+
+    @Test fun preparedReplyGetsTheSameDrawCheckBeforeAutoplay() {
+        val before = "rnbqkb1r/pppppppp/5n2/8/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 2 2"
+        val session = PonderSession(before, "f3g1", cycle.dropLast(1),
+            startedAtNanos = System.nanoTime() - 1_000_000_000L)
+        session.complete(BestMove("f6g8", null, 0, 18, positionFen = cycleFen))
+        set(EngineLoop, "ponderSession", session)
+        main.alternative = BestMove("e7e5", "g1f3", 10)
+        deliverCycle(9000)
+        startWorker()
+        val command = waitForCommand()
+        assertEquals("e7e5", command.getString("move"))
+        assertEquals("search", command.getString("source"))
+        assertEquals(1, main.analyses.get())
+        assertTrue("e7e5" in main.restricted)
+    }
+
     @Test fun correctedHistoryReachesTheWorkerAndUsesThePreparedAutoplay() {
         // The FEN constructor fires before ChessGameState owns the new history.
         BridgePublisher.publishSnapshot(target, "w", "w", history)
@@ -642,14 +717,20 @@ class PonderAutoplayTest {
         var onAnalyse: (() -> Unit)? = null
         var onStopEngine: (() -> Unit)? = null
         var onPonder: ((AtomicBoolean, (BestMove) -> Unit) -> Unit)? = null
+        var alternative: BestMove? = null
+        var restricted = emptyList<String>()
         var analysisResult = BestMove("b1c3", null, 10, 16) // Differs from cached g1f3.
         private var live = true
         override fun isRunning() = live
         override fun start() { live = true }
         override fun stop() { live = false; onStopEngine?.invoke() }
-        override fun analyse(fen: String, movetimeMs: Long, depth: Int): BestMove {
+        override fun analyse(fen: String, movetimeMs: Long, depth: Int, searchMoves: List<String>): BestMove {
             analyses.incrementAndGet()
             onAnalyse?.invoke()
+            if (searchMoves.isNotEmpty()) {
+                restricted = searchMoves
+                return requireNotNull(alternative)
+            }
             return analysisResult
         }
         override fun ponder(fen: String, ponderMove: String, movetimeMs: Long, depth: Int,

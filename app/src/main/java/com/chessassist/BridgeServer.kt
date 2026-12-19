@@ -3,6 +3,7 @@ package com.chessassist
 import android.util.Log
 import com.chessassist.engine.EngineLoop
 import io.github.a1175815821.chesspilot.GameEnd
+import io.github.a1175815821.chesspilot.MatchClocks
 import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.InputStreamReader
@@ -307,6 +308,9 @@ object BridgeServer {
                     moves = moves,
                     gameId = game,
                     end = end,
+                    clocks = if (o.has("clockAt")) MatchClocks(
+                        o.optLong("whiteMs", -1), o.optLong("blackMs", -1), o.optLong("clockAt", -1),
+                    ) else null,
                 )
             }
             "adapter" -> EngineLoop.onHookAdapterStatus(o.optString("status").take(240))

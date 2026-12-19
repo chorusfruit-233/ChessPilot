@@ -101,7 +101,7 @@ object BridgeClient {
 
     fun sendPosition(
         fen: String?, userColor: String?, turnColor: String?, moves: List<String>,
-        gameId: String?, end: GameEnd?,
+        gameId: String?, end: GameEnd?, clocks: MatchClocks?,
     ) {
         val obj = JSONObject().apply {
             put("t", "position")
@@ -112,6 +112,11 @@ object BridgeClient {
             put("game", gameId)
             put("end", end?.reason)
             put("outcome", end?.outcome)
+            if (clocks != null) {
+                put("whiteMs", clocks.whiteMs)
+                put("blackMs", clocks.blackMs)
+                put("clockAt", clocks.sampledAtMs)
+            }
         }
         synchronized(snapshotLock) {
             lastSnapshot = obj

@@ -59,11 +59,13 @@ internal class PromotionPicker(
         return pieceId.get(pawn) as? String
     }
 
+    fun displayColumn(uci: String, flipped: Boolean): Int =
+        if (flipped) 'h' - uci[2] + 1 else uci[2] - 'a' + 1
+
     fun select(controller: Any, uci: String, flipped: Boolean, finishMenu: (Int) -> Unit) {
         val rank = uci[3] - '0'
-        val file = uci[2] - 'a' + 1
         val piece = pieceValues.getValue(uci[4])
-        choose.invoke(controller, if (flipped) 9 - rank else rank, if (flipped) 9 - file else file, piece)
+        choose.invoke(controller, if (flipped) 9 - rank else rank, displayColumn(uci, flipped), piece)
         reset.invoke(controller)
         finishMenu(piece)
     }

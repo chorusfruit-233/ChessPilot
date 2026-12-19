@@ -11,8 +11,8 @@ android {
         applicationId = "com.chessassist"
         minSdk = 27
         targetSdk = 34
-        versionCode = 16
-        versionName = "0.6.9"
+        versionCode = 17
+        versionName = "0.6.10"
         ndk {
             // Stockfish builds for arm64 (NNUE needs NEON); armeabi-v7a optional but slow.
             abiFilters += listOf("arm64-v8a")
@@ -59,6 +59,8 @@ kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarg
 
 dependencies {
     implementation(project(":module"))
+    implementation("com.github.bhlangonijr:chesslib:1.3.6")
+    implementation("org.apache.commons:commons-lang3:3.18.0")
     implementation("io.github.libxposed:service:102.0.0")
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.lifecycle:lifecycle-service:2.8.4")

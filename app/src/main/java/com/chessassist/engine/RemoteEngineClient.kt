@@ -183,7 +183,7 @@ class RemoteEngineClient : EngineClient {
 
     // ------------------------------------------------------- EngineClient
 
-    override fun analyse(fen: String, movetimeMs: Long, depth: Int): BestMove? {
+    override fun analyse(fen: String, movetimeMs: Long, depth: Int, searchMoves: List<String>): BestMove? {
         if (!isRunning()) return null
         // Light shape check (server re-checks strictly): never waste a
         // round-trip + server movetime on junk.
@@ -195,6 +195,7 @@ class RemoteEngineClient : EngineClient {
         try {
             send(JSONObject().apply {
                 put("t", "analyse")
+                if (searchMoves.isNotEmpty()) put("searchMoves", org.json.JSONArray(searchMoves))
                 put("id", id)
                 put("fen", fen)
                 put("movetimeMs", movetimeMs)

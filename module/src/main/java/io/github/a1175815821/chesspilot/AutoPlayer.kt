@@ -277,7 +277,8 @@ class AutoPlayer internal constructor(
                 val state = picker.readState(pending.controller) ?: return@onPlayableBoard
                 if (bridge.extractFen(state) != pending.fen) return@onPlayableBoard
                 val pawn = picker.selectedPawnId(state, pending.uci) ?: return@onPlayableBoard
-                when (val menu = picker.menu.choice(pending.view, pawn, pending.uci[4])) {
+                val column = picker.displayColumn(pending.uci, pending.flipped)
+                when (val menu = picker.menu.choice(pending.view, pawn, pending.uci[4], column)) {
                     is RivePromotionMenu.Choice.Legacy -> {
                         // Its own promotion callback clears pendingPromotion.
                         if (pendingPromotion.get() === pending) {

@@ -6,6 +6,7 @@ import com.chessassist.BridgeServer
 import com.chessassist.BridgeSettings
 import com.chessassist.OverlayManager
 import io.github.a1175815821.chesspilot.GameEnd
+import io.github.a1175815821.chesspilot.MatchClocks
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
@@ -115,6 +116,7 @@ object EngineLoop {
     private data class Position(
         val fen: String? = null, val user: String? = null, val turn: String? = null,
         val moves: List<String> = emptyList(), val gameId: String? = null, val end: GameEnd? = null,
+        val clocks: MatchClocks? = null, val recentFens: List<String> = emptyList(),
     )
 
     @Volatile private var pending = Position()
@@ -530,8 +532,8 @@ object EngineLoop {
     /** A terminal snapshot applies to its entire game, including later render updates. */
     fun onPosition(
         fen: String?, userColor: String?, turnColor: String?, moves: List<String>,
-        gameId: String? = null, end: GameEnd? = null,
-    ) = receivePosition(Position(fen, userColor, turnColor, moves, gameId, end))
+        gameId: String? = null, end: GameEnd? = null, clocks: MatchClocks? = null,
+    ) = receivePosition(Position(fen, userColor, turnColor, moves, gameId, end, clocks))
 
     private fun receivePosition(position: Position, fromEngine: Boolean = false) {
         val enginesToStop = synchronized(pendingLock) {
@@ -554,7 +556,12 @@ object EngineLoop {
             val user = chessColor(position.user) ?: previous.user.takeUnless { newGame || legacyStart }
             val turn = chessColor(fen?.split(' ')?.getOrNull(1)) ?: chessColor(position.turn)
             val colorChanged = previous.fen != null && !newGame && !legacyStart && previous.user != user
-            pending = position.copy(fen = fen, user = user, turn = turn, end = end)
+            val recent = when {
+                newGame || legacyStart || previous.fen == null -> emptyList()
+                previous.fen == fen -> previous.recentFens
+                else -> (previous.recentFens + previous.fen).takeLast(100)
+            }
+            pending = position.copy(fen = fen, user = user, turn = turn, end = end, recentFens = recent)
             if (position.fen != null) lastPositionAt = System.currentTimeMillis()
             else if (newGame) lastPositionAt = 0
             lastPositionFen = fen
@@ -774,12 +781,37 @@ object EngineLoop {
         return "$mode · $res$depth$cpu"
     }
 
-    /**
-     * Publish one analysed bestmove: shared by the normal search and the
-     * ponder-hit fast path (which skips searching entirely). Also stores the
-     * engine's predicted reply ([BestMove.ponder]) for the next ponder round.
-     * Caller owns generation checks around this (see loop).
-     */
+    /** Only risk positions need a second, restricted search on the main engine.
+     * Keep the position lock free so that game-end and board changes can cancel it. */
+    private fun preferContinuation(position: Position, best: BestMove, generation: Long): BestMove {
+        val snapshot = pending
+        val fen = position.fen ?: return best
+        val engine = client ?: return best
+        if (!isPlayable(position) || generation != workerGen) return best
+        val chosen = DrawPolicy.choose(
+            fen, snapshot.moves, position.user, snapshot.clocks, best, android.os.SystemClock::elapsedRealtime,
+            snapshot.recentFens,
+        ) { allowed, budget ->
+            synchronized(pendingLock) {
+                if (generation != workerGen || !isPlayable(position) || client !== engine) return@choose null
+                analysingClient = engine
+            }
+            try {
+                engine.analyse(fen, budget, searchMoves = allowed)
+            } catch (e: Exception) {
+                Log.w(TAG, "Alternative search failed", e)
+                null
+            } finally {
+                synchronized(pendingLock) {
+                    if (analysingClient === engine) analysingClient = null
+                }
+            }
+        }
+        if (chosen !== best && isPlayable(position)) note("避和 ${best.uci} → ${chosen.uci}")
+        return chosen
+    }
+
+    /** Publish the final choice and use its predicted reply for the next ponder round. */
     private fun publishBest(position: Position, fen: String, stm: String?, best: BestMove, ponderHit: Boolean) {
         val user = position.user
         if (best.uci == "(none)") {
@@ -1176,6 +1208,7 @@ object EngineLoop {
                     }
                     is PonderHandoff.Ready -> {
                         val session = handoff.session
+                        val chosen = preferContinuation(position, handoff.best, gen)
                         synchronized(pendingLock) {
                             if (!isStale() && isPlayable(position) && ponderSession === session &&
                                 BridgeSettings.ponderEnabled && session.limits == BridgeSettings.ponderLimits &&
@@ -1183,10 +1216,12 @@ object EngineLoop {
                             ) {
                                 ponderSession = null
                                 session.cancel()
-                                lastPonderHit = "命中 ${session.prediction} → ${handoff.best.uci} · 深度${handoff.best.depth}"
+                                lastPonderHit = if (chosen === handoff.best) {
+                                    "命中 ${session.prediction} → ${chosen.uci} · 深度${chosen.depth}"
+                                } else "命中 ${session.prediction}，避和改走 ${chosen.uci}"
                                 lastAnalysedFen = fen
                                 lastAnalysedUser = user
-                                publishBest(position, fen, stm, handoff.best, ponderHit = true)
+                                publishBest(position, fen, stm, chosen, ponderHit = chosen === handoff.best)
                             }
                         }
                         continue
@@ -1256,7 +1291,9 @@ object EngineLoop {
                             "for ${mt}ms budget (uci=${best.uci})")
                         note("分析深度异常：${mt}ms 只搜到深度${best.depth}（${best.uci}），结果仍采用")
                     }
-                    publishBest(position, fen, stm, best, ponderHit = false)
+                    val chosen = preferContinuation(position, best, gen)
+                    if (isStale()) return
+                    publishBest(position, fen, stm, chosen, ponderHit = false)
                 } else {
                     // Transient failure (timeout/crash): do NOT mark as analysed or the
                     // position would never be retried until the next move. Back off

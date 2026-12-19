@@ -13,6 +13,7 @@ import kotlin.math.exp
 object ChessMath {
 
     private const val K = 0.00368208
+    internal const val EVEN_MIN = 0.4
 
     /** Traffic-light colors for win rates (ARGB). */
     const val C_WIN = 0xFF69F0AE.toInt()
@@ -34,7 +35,7 @@ object ChessMath {
     fun winRateColor(v: Double?): Int = when {
         v == null -> C_DIM
         v >= 0.6 -> C_WIN
-        v >= 0.4 -> C_MID
+        v >= EVEN_MIN -> C_MID
         else -> C_LOSE
     }
 

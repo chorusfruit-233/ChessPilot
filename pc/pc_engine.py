@@ -41,6 +41,7 @@ Usage:
 import argparse
 import json
 import queue
+import re
 import select
 import shutil
 import socket
@@ -355,7 +356,12 @@ class Engine:
         return None
 
     # -- jobs (all hold `lock`: one job at a time) ----------------------
-    def analyse(self, req_id, fen, movetime_ms=0, depth=0, disconnected=None):
+    def analyse(self, req_id, fen, movetime_ms=0, depth=0, disconnected=None, search_moves=None):
+        if search_moves is not None and not (
+                isinstance(search_moves, list) and 0 < len(search_moves) <= 256 and
+                all(isinstance(m, str) and re.fullmatch(r"[a-h][1-8][a-h][1-8][qrbn]?", m)
+                    for m in search_moves)):
+            return {"t": "error", "id": req_id, "message": "invalid searchMoves"}
         with self.lock:
             if not self._sane_fen(fen):
                 return {"t": "error", "id": req_id,
@@ -368,7 +374,7 @@ class Engine:
             # Request wins when present (phone remote sliders); server flags
             # are defaults for clients that omit them.
             use_mt = movetime_ms if movetime_ms > 0 else self.movetime_ms
-            use_d = depth if depth > 0 else self.depth
+            use_d = depth if depth > 0 or search_moves else self.depth
             self.pondering = False
             self.ponder_result = None
             self.ponder_event.clear()
@@ -376,7 +382,10 @@ class Engine:
             self._sniff_reset()
             try:
                 self._send(f"position fen {fen}")
-                self._send(self._go_cmd(use_mt, use_d))
+                go = self._go_cmd(use_mt, use_d)
+                if search_moves:
+                    go += " searchmoves " + " ".join(search_moves)
+                self._send(go)
             except Exception as e:
                 return {"t": "error", "id": req_id, "message": f"send: {e}"}
             budget = 180 if use_d else (use_mt / 1000 + 30)
@@ -569,7 +578,8 @@ def handle_conn(conn, addr, engine):
                 if t == "analyse":
                     res = engine.analyse(rid, o.get("fen", ""),
                                          o.get("movetimeMs", 0) or 0,
-                                         o.get("depth", 0) or 0, disconnected)
+                                         o.get("depth", 0) or 0, disconnected,
+                                         o.get("searchMoves"))
                 elif t == "ponder":
                     res = engine.ponder(rid, o.get("fen", ""),
                                         o.get("ponderMove", ""),
