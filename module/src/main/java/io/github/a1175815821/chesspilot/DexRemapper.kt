@@ -12,13 +12,31 @@ internal class DexRemapper(private val dex: DexKitBridge) {
     private val methods = mutableMapOf<String, String>()
     private val fields = mutableMapOf<String, String>()
 
+    // DexKit can scan all string groups together. Still require every marker,
+    // the complete method signature and a single match before trusting a result.
+    private val markers = dex.batchFindMethodUsingStrings {
+        groups(mapOf(
+            "chessFen" to listOf("ChessFen(piecePlacementString="),
+            "setupModel" to listOf("ChessGameSetupModel(fenNotation="),
+            "chessGameState" to listOf("ChessGameState(fen="),
+            "square" to listOf("ChessCoordinate(row="),
+            "move" to listOf("ChessMove(from="),
+            "reset" to listOf("ResetArrows"),
+            "king" to listOf("KingColorAndSpecialState(color=", ", specialState="),
+            "pvpPayload" to listOf("GameEnd(outcome=", ", delayBeforeTakingActionMs="),
+            "params" to listOf("MatchParams(matchId=", ", fromLanguage=", ", userId="),
+            "dbRenderer" to listOf("pieces", "promotion_box_db_trig"),
+            "miniGameEnd" to listOf(" game is ended outcome :", "matchParams"),
+        ))
+    }
+
     fun discover(): JSONObject {
-        val fen = model("chessFen", "ChessFen(piecePlacementString=")
-        val setup = model("setupModel", "ChessGameSetupModel(fenNotation=")
-        val state = model("chessGameState", "ChessGameState(fen=")
-        val square = model("square", "ChessCoordinate(row=")
-        val move = model("move", "ChessMove(from=")
-        val reset = markedClass("ResetArrows")
+        val fen = model("chessFen")
+        val setup = model("setupModel")
+        val state = model("chessGameState")
+        val square = model("square")
+        val move = model("move")
+        val reset = markedClass("reset")
 
         // The state reader uses these field layouts. A changed layout must be
         // understood before we use its position for a search or a tap.
@@ -63,7 +81,7 @@ internal class DexRemapper(private val dex: DexKitBridge) {
     }
 
     private fun discoverBoardEnd(controller: ClassData, state: ClassData, live: MethodData) {
-        val king = markedClass("KingColorAndSpecialState(color=", ", specialState=")
+        val king = markedClass("king")
         rememberField("kingColor", king, COLOR)
         rememberField("kingSpecialState", king, MODEL + "KingSpecialState")
         remember("kingState", state.methods.filter { method ->
@@ -118,9 +136,7 @@ internal class DexRemapper(private val dex: DexKitBridge) {
         val pieceId = pieceAt.returnType?.fields?.singleOrNull {
             it.typeName == STRING && !Modifier.isStatic(it.modifiers)
         } ?: return null
-        val dbRenderer = dex.findMethod {
-            matcher { usingStrings("pieces", "promotion_box_db_trig") }
-        }.singleOrNull()
+        val dbRenderer = markers["dbRenderer"]?.singleOrNull()
         val dbIndices = dbRenderer?.let { renderer ->
             renderer.usingFields.map { it.field }.distinctBy { it.descriptor }.singleOrNull {
                 it.className == renderer.className && it.typeName == "java.util.Map" && Modifier.isStatic(it.modifiers)
@@ -158,7 +174,7 @@ internal class DexRemapper(private val dex: DexKitBridge) {
         remember("sessionCleared", session.methods.filter { it.name == "onCleared" && it.matches("void") })
 
         val siblings = dex.findClass { matcher { superClass(session.name) } }
-        val pvpPayload = markedClass("GameEnd(outcome=", ", delayBeforeTakingActionMs=")
+        val pvpPayload = markedClass("pvpPayload")
         pvpPayload.requireFields("a" to "${MATCH}network.ChessMatchOutcome", "b" to END_REASON)
         val pvpEnd = remember("pvpGameEnd", siblings.flatMap { it.methods }.filter {
             it.isMethod && !Modifier.isStatic(it.modifiers) && it.returnTypeName == OBJECT &&
@@ -168,15 +184,11 @@ internal class DexRemapper(private val dex: DexKitBridge) {
         rememberField("pvpPlayerColor", pvp, "${MATCH}network.ChessMatchPlayerColor")
         classes["pvpSession"] = pvp.name
 
-        val roundEnd = remember("miniGameEnd", dex.findMethod {
-            matcher {
-                returnType("void")
-                paramTypes(END_OUTCOME, END_REASON)
-                usingStrings(" game is ended outcome :", "matchParams")
-            }
-        }.filter { it.isMethod && !Modifier.isStatic(it.modifiers) })
+        val roundEnd = remember("miniGameEnd", markers["miniGameEnd"].orEmpty().filter {
+            it.matches("void", END_OUTCOME, END_REASON)
+        })
         val miniGame = requireNotNull(roundEnd.declaredClass)
-        val params = markedClass("MatchParams(matchId=", ", fromLanguage=", ", userId=")
+        val params = markedClass("params")
         params.requireFields("a" to STRING, "b" to fen)
         miniGame.requireFields("a" to controller, "g" to params.name)
         classes["miniGame"] = miniGame.name
@@ -207,19 +219,12 @@ internal class DexRemapper(private val dex: DexKitBridge) {
         fields["miniSessionClock"] = clock.descriptor
     }
 
-    private fun model(role: String, marker: String): ClassData = markedClass(marker).also {
-        classes[role] = it.name
-    }
+    private fun model(role: String): ClassData = markedClass(role).also { classes[role] = it.name }
 
-    private fun markedClass(vararg markers: String): ClassData {
-        val method = dex.findMethod {
-            matcher {
-                name("toString")
-                returnType(STRING)
-                paramTypes()
-                usingStrings(*markers)
-            }
-        }.unique(markers.first())
+    private fun markedClass(role: String): ClassData {
+        val method = markers[role].orEmpty().filter {
+            it.name == "toString" && it.matches(STRING)
+        }.unique(role)
         return requireNotNull(method.declaredClass)
     }
 
