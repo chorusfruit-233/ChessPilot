@@ -16,7 +16,9 @@ foreach(variant IN ITEMS armv8 armv8_dotprod)
     target_include_directories(${target} PRIVATE ${SF_SRC} ${SF_SRC}/nnue)
     target_compile_definitions(${target} PRIVATE
         UNIVERSAL_BINARY Stockfish=Stockfish_${variant}
-        USE_PTHREADS USE_NEON=8 USE_POPCNT NDEBUG ARCH=${variant})
+        # Stockfish selects its bitboard and NNUE kernels via this Makefile
+        # macro. Clang targeting AArch64 does not define it automatically.
+        IS_64BIT USE_PTHREADS USE_NEON=8 USE_POPCNT NDEBUG ARCH=${variant})
     target_compile_options(${target} PRIVATE -O3 -fno-exceptions -funroll-loops -flto=thin)
     set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     if(variant STREQUAL armv8_dotprod)
@@ -40,6 +42,10 @@ endforeach()
 
 # One network shared by both namespaces; retain offline, embedded NNUE loading.
 add_executable(stockfish-bin cpu_dispatch.cpp nnue_embed.cpp ${SF_BUNDLES})
+target_compile_definitions(stockfish-bin PRIVATE IS_64BIT)
+# The assembler .incbin dependency is invisible to Ninja's C++ dependency scanner.
+set_source_files_properties(nnue_embed.cpp PROPERTIES
+    OBJECT_DEPENDS "${SF_SRC}/nn-1a298aa575a0.nnue")
 target_include_directories(stockfish-bin PRIVATE ${SF_SRC})
 target_compile_options(stockfish-bin PRIVATE -O3 -march=armv8-a)
 target_link_options(stockfish-bin PRIVATE -Wl,-z,nostart-stop-gc -Wl,-z,max-page-size=16384)
