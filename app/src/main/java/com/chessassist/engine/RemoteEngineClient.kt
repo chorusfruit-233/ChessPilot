@@ -90,6 +90,7 @@ internal class RemoteEngineClient : EngineClient {
     private fun result(obj: JSONObject): BestMove? {
         val move = obj.optString("uci")
         if (move != "(none)" && !PositionRules.isMove(move)) return null
+        fun number(key: String) = obj.optLong(key, -1).takeIf { it >= 0 }
         return BestMove(
             uci = move,
             ponder = obj.optString("ponder").takeIf(PositionRules::isMove),
@@ -97,6 +98,7 @@ internal class RemoteEngineClient : EngineClient {
             depth = obj.optInt("depth", 0).coerceIn(0, 256),
             isMate = obj.optBoolean("isMate", false),
             positionFen = obj.optString("fen").takeIf { !obj.isNull("fen") && it.length in 20..110 },
+            stats = SearchStats(number("timeMs"), number("nps"), number("nodes")),
         )
     }
 

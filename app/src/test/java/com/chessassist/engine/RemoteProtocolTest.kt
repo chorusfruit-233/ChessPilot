@@ -67,6 +67,7 @@ class RemoteProtocolTest {
                     assertEquals(target, hit?.positionFen)
                     assertEquals(6, hit?.depth)
                     assertNotNull(hit?.scoreCp)
+                    assertTrue(requireNotNull(hit?.stats?.nodes) > 0)
                     repeat(6) {
                         val progress = CountDownLatch(1)
                         val interrupted = FutureTask {

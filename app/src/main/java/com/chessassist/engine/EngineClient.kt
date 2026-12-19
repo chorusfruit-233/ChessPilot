@@ -33,4 +33,21 @@ data class BestMove(
     val uci: String, val ponder: String?, val scoreCp: Int?, val depth: Int = 0,
     val isMate: Boolean = false,
     val positionFen: String? = null,
+    val stats: SearchStats? = null,
 )
+
+/** Values reported by one completed engine iteration. Response latency
+ * additionally includes board confirmation, transport and any draw check. */
+data class SearchStats(val timeMs: Long?, val nps: Long?, val nodes: Long?) {
+    fun summary(depth: Int) = listOfNotNull(
+        "深度 $depth".takeIf { depth > 0 },
+        timeMs?.let { "$it ms" },
+        nps?.let { speed ->
+            when {
+                speed >= 1_000_000 -> "${speed / 1_000_000}.${speed / 100_000 % 10} M 节点/秒"
+                speed >= 1000 -> "${speed / 1000} k 节点/秒"
+                else -> "$speed 节点/秒"
+            }
+        },
+    ).joinToString(" · ")
+}

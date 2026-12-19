@@ -98,6 +98,8 @@ class StockfishClientTest {
         assertEquals(target, ready.positionFen)
         assertEquals(5, ready.depth)
         assertNotNull(ready.scoreCp)
+        assertTrue(requireNotNull(ready.stats?.nodes) > 0)
+        assertTrue(requireNotNull(ready.stats?.timeMs) >= 0)
         assertTrue(PositionRules.load(target)!!.legalMoves().any { it.toString() == ready.uci })
         assertEquals("a7a8n", engine.analyse("8/P7/6k1/8/8/8/8/4K3 w - - 0 1", 50, 3, listOf("a7a8n"))?.uci)
     }

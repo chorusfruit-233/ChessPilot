@@ -90,6 +90,8 @@ object EngineLoop {
     /** Final search depth of the last analysis (0 = unknown): engine-health readout. */
     @Volatile var lastDepth: Int = 0
         private set
+    private var lastStats: SearchStats? = null
+    private var lastResponseMs = 0L
 
     /** Last time the hook published a position (0 = never: LSPosed side not working). */
     @Volatile var lastPositionAt: Long = 0
@@ -560,6 +562,8 @@ object EngineLoop {
         lastScoreStm = null
         lastScoreUser = null
         lastDepth = 0
+        lastStats = null
+        lastResponseMs = 0
         lastPonderMove = null
         lastPonderHit = null
         lastPushedPonderKey = null
@@ -784,12 +788,14 @@ object EngineLoop {
             lastScoreStm = stm
             lastScoreUser = user
             lastDepth = best.depth
+            lastStats = best.stats
+            lastResponseMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - position.firstSeenNs).coerceAtLeast(0)
             lastPonderMove = best.ponder
             lastResultFromPonder = ponderHit
             lastError = null
             val wr = ChessMath.formatWinRate(best.scoreCp, stm, user)
             val ponderNote = if (best.ponder != null) "，ponder ${best.ponder}" else ""
-            note("最佳招法 ${best.uci}（深度${best.depth}，cp=${best.scoreCp}，$wr$ponderNote）")
+            note("推荐 ${best.uci}（深度 ${best.depth}，$wr$ponderNote）· 响应 $lastResponseMs ms")
             if (ponderHit) note("极限思考${lastPonderHit.orEmpty()}，复用预计算结果")
             BridgeServer.pushBestmove(
                 best.uci, fen, autoplay, BridgeSettings.autoPlayDelayMs, ponderHit, position.gameId,
@@ -876,11 +882,22 @@ object EngineLoop {
         val error: String?,
         val gameStatus: String?,
         val gameResult: String,
+        val serviceRunning: Boolean,
+        val connected: Boolean,
+        val searching: Boolean,
+        val performance: String,
+        val response: String,
+        val fromPonder: Boolean,
+        val positionAgo: String,
     )
 
-    fun snapshot(): StatusSnapshot {
+    fun snapshot(): StatusSnapshot = synchronized(pendingLock) {
         val c = client
-        val end = pending.end
+        val position = pending
+        val end = position.end
+        val fresh = end == null && lastBestMove != null && analysedFen == position.fen
+        val stale = staleMinutes()
+        val hit = fresh && lastResultFromPonder
         val hookState = hookConnectionLine()
         val engineLabel = when (engineState) {
             STATE_RUNNING -> if (client == null) "待机" else "运行中"
@@ -894,7 +911,7 @@ object EngineLoop {
             STATE_FAILED -> ChessMath.C_LOSE
             else -> ChessMath.C_DIM
         }
-        return StatusSnapshot(
+        StatusSnapshot(
             engineLabel = engineLabel,
             engineColor = engineColor,
             hookLine = hookState,
@@ -902,14 +919,14 @@ object EngineLoop {
             engineResLine = engineResLine(c),
             ponderLine = ponderLine(),
             backendLine = backendLine(),
-            fen = currentFen ?: "-",
-            userColor = pending.user,
-            bestMove = lastBestMove.takeIf { end == null },
-            bestAgo = if (lastBestMove != null) ago(lastBestMoveAt) else "",
-            winText = if (lastBestMove != null) {
+            fen = position.fen ?: "-",
+            userColor = position.user,
+            bestMove = lastBestMove.takeIf { fresh },
+            bestAgo = if (fresh) ago(lastBestMoveAt) else "",
+            winText = if (fresh) {
                 ChessMath.formatWinRate(lastScoreCp, lastScoreStm, lastScoreUser)
             } else "",
-            winRate01 = if (lastBestMove != null) {
+            winRate01 = if (fresh) {
                 ChessMath.userWinRate01(lastScoreCp, lastScoreStm, lastScoreUser)
             } else null,
             settingsLine = BridgeSettings.describe(),
@@ -918,12 +935,22 @@ object EngineLoop {
                 "开（${BridgeSettings.autoPlayDelayMs}ms）"
             } else "关",
             heartbeatAgo = ago(lastLoopAt),
-            staleMinOrNull = staleMinutes().let { if (it >= 0) it else null },
-            oursTurnWaiting = (staleMinutes() >= 0) &&
+            staleMinOrNull = stale.takeIf { it >= 0 },
+            oursTurnWaiting = stale >= 0 &&
                 lastTurnColor != null && lastTurnColor == lastUserColor,
             error = lastError,
             gameStatus = end?.let(::endTitle),
             gameResult = end?.let(::endDetail).orEmpty(),
+            serviceRunning = running.get(),
+            connected = BridgeServer.hookConnected(),
+            searching = analysis != null,
+            performance = lastStats?.summary(lastDepth).orEmpty().ifEmpty {
+                if (lastDepth > 0) "深度 $lastDepth" else "—"
+            },
+            response = if (lastBestMove == null) "—" else
+                (if (lastResultFromPonder) "预判命中" else "常规搜索") + " · $lastResponseMs ms",
+            fromPonder = hit,
+            positionAgo = if (lastPositionAt > 0) ago(lastPositionAt) else "尚未收到",
         )
     }
 
@@ -952,38 +979,24 @@ object EngineLoop {
     }
 
     fun statusText(): String {
-        val c = client
-        val hookState = hookConnectionLine()
-        val engineLabel = when (engineState) {
-            STATE_RUNNING -> if (client == null) "待机" else "运行中"
-            STATE_STARTING -> "启动中…"
-            STATE_FAILED -> "启动失败"
-            else -> "已停止"
-        }
+        val s = snapshot()
         return buildString {
-            appendLine("引擎状态：$engineLabel")
-            appendLine("Hook 连接：$hookState")
-            appendLine("NNUE：${c?.loadedNnue ?: "-"}")
-            appendLine("引擎配置：${engineResLine(c)}")
-            appendLine("算力后端：${backendLine()}")
-            appendLine("极限思考：${ponderLine()}")
-            appendLine("当前 FEN：${currentFen ?: "-"}")
-            pending.end?.let { appendLine(listOf(endTitle(it), endDetail(it)).filter(String::isNotEmpty).joinToString(" · ")) }
-            appendLine("最佳招法：${lastBestMove ?: "-"}${if (lastBestMove != null) "（${ago(lastBestMoveAt)}${if (lastDepth > 0) " · 深度$lastDepth" else ""}）" else ""}")
-            if (lastBestMove != null) {
-                appendLine("${ChessMath.formatWinRate(lastScoreCp, lastScoreStm, lastScoreUser)}")
-            }
-            appendLine("思考设置：${BridgeSettings.describe()}")
-            appendLine(
-                "自动走棋：${if (BridgeSettings.autoPlayEnabled) "开（${BridgeSettings.autoPlayDelayMs}ms）" else "关"}"
-            )
-            appendLine("循环心跳：${ago(lastLoopAt)}（停住不动=工作线程卡死）")
-            val stale = staleMinutes()
-            if (stale >= 0) appendLine("局面停滞：${stale}分无新局面")
-            if (stale >= 0 && lastTurnColor != null && lastTurnColor == lastUserColor) {
-                appendLine("轮到你走棋")
-            }
-            if (lastError != null) appendLine("最近错误：$lastError")
+            appendLine("引擎状态  ${s.engineLabel}")
+            appendLine("Hook 连接  ${s.hookLine}")
+            appendLine("NNUE  ${s.nnue}")
+            appendLine("引擎配置  ${s.engineResLine}")
+            appendLine("算力后端  ${s.backendLine}")
+            appendLine("思考设置  ${s.settingsLine}")
+            appendLine("极限思考  ${s.ponderLine}")
+            appendLine("上次搜索  ${s.performance}")
+            appendLine("上次响应  ${s.response}")
+            appendLine("自动走棋  ${s.autoLine}")
+            appendLine("当前 FEN  ${s.fen}")
+            appendLine("最近棋盘  ${s.positionAgo}")
+            appendLine("执棋颜色  ${s.userColor ?: "待确认"}")
+            s.bestMove?.let { appendLine("当前推荐  $it · ${s.winText} · ${s.bestAgo}") }
+            s.gameStatus?.let { appendLine("$it  ${s.gameResult}") }
+            s.error?.let { appendLine("最近错误  $it") }
         }
     }
 

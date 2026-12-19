@@ -159,7 +159,7 @@ internal class StockfishClient(
                     words.getOrNull(3)?.takeIf(PositionRules::isMove) else null
                 // Only pair a final move with its own completed, exact score.
                 val info = exact?.takeIf { it.uci == move }
-                return BestMove(move, next, info?.scoreCp, info?.depth ?: 0, info?.isMate == true, target)
+                return BestMove(move, next, info?.scoreCp, info?.depth ?: 0, info?.isMate == true, target, info?.stats)
             }
             if (stopping) continue
             if (line.startsWith("Fen: ")) target = line.substring(5).trim()
