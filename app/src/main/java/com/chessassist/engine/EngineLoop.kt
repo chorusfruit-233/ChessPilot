@@ -358,7 +358,7 @@ object EngineLoop {
             if (gen != workerGen || !isPlayable(position)) return null
             val existing = client
             if (existing?.isRunning() == true) return existing
-            if (existing is RemoteEngineClient) markRemoteDown("连接中断")
+            if (existing is RemoteEngineClient && !existing.reconnectAfterCancel) markRemoteDown("连接中断")
             closeAsync(detachClient())
             engineState = STATE_STARTING
             clientRevision

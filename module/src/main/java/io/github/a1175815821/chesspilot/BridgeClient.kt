@@ -1,8 +1,6 @@
 package io.github.a1175815821.chesspilot
 
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -242,7 +240,7 @@ object BridgeClient {
     }
 
     private fun readLoop(sock: Socket) {
-        val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+        val reader = LineReader(sock.getInputStream())
         while (running.get()) {
             val line = try {
                 reader.readLine()

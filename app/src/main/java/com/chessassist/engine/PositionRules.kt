@@ -79,3 +79,14 @@ internal class CheckedPosition(val fen: String, val board: Board) {
     fun accepts(result: BestMove): Boolean =
         result.uci in legal && (result.positionFen == null || PonderSession.samePosition(result.positionFen, fen))
 }
+
+internal fun validSearch(
+    fen: String, movetimeMs: Long, depth: Int, moves: List<String>, prediction: String?,
+): Boolean {
+    if (depth !in 0..128 || movetimeMs !in 0L..180_000L || depth == 0 && movetimeMs == 0L) return false
+    val board = PositionRules.load(fen) ?: return false
+    if (prediction == null && moves.isEmpty()) return true
+    val legal = board.legalMoves().mapTo(HashSet()) { it.toString() }
+    if (prediction != null) return prediction in legal && moves.isEmpty()
+    return moves.size <= legal.size && moves.all { legal.remove(it) }
+}

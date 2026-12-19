@@ -103,14 +103,7 @@ class StockfishClient internal constructor(
         cancelled: AtomicBoolean, onUpdate: ((BestMove) -> Unit)?,
     ): BestMove? = synchronized(owner) {
         val process = current.get() ?: return null
-        if (cancelled.get() || !process.alive || depth !in 0..128 ||
-            (depth == 0 && movetimeMs !in 1L..180_000L)) return null
-        val board = PositionRules.load(fen) ?: return null
-        if (prediction != null || moves.isNotEmpty()) {
-            val legal = board.legalMoves().mapTo(HashSet()) { it.toString() }
-            if (prediction != null && prediction !in legal) return null
-            if (moves.size > legal.size || !legal.containsAll(moves)) return null
-        }
+        if (cancelled.get() || !process.alive || !validSearch(fen, movetimeMs, depth, moves, prediction)) return null
         if (prediction != null) activePonder.set(cancelled)
         try {
             configure(process, first = false)

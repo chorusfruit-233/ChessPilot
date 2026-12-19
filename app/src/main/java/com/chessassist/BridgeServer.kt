@@ -5,8 +5,7 @@ import com.chessassist.engine.EngineLoop
 import io.github.a1175815821.chesspilot.GameEnd
 import io.github.a1175815821.chesspilot.MatchClocks
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import io.github.a1175815821.chesspilot.LineReader
 import java.io.OutputStream
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -265,7 +264,7 @@ object BridgeServer {
             try { sock.soTimeout = 30_000 } catch (_: Throwable) {}
             out = sock.getOutputStream()
             hookOutputs.add(out)
-            val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+            val reader = LineReader(sock.getInputStream())
             while (running.get()) {
                 val line = try {
                     reader.readLine()
