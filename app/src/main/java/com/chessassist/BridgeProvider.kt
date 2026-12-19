@@ -5,6 +5,8 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.Binder
+import android.os.Process
 import com.chessassist.engine.EngineLoop
 
 /**
@@ -29,22 +31,20 @@ class BridgeProvider : ContentProvider() {
     companion object {
         // com.android.shell (adb) is intentionally allowed: shell already has full
         // device control, and this keeps field diagnostics (`content call`) working.
-        private val ALLOWED_CALLERS = setOf("com.duolingo", "com.chessassist", "com.android.shell")
+        private const val SHELL_UID = 2000
     }
 
     override fun onCreate(): Boolean = true
 
     private fun isCallerAllowed(): Boolean {
-        val caller = try {
-            callingPackage
-        } catch (_: Throwable) {
-            null
+        val uid = Binder.getCallingUid()
+        if (uid == Process.myUid() || uid == SHELL_UID || uid == 0) return true
+        return try {
+            // Android verifies that callingPackage actually belongs to the UID.
+            callingPackage == "com.duolingo"
+        } catch (_: SecurityException) {
+            false
         }
-        // callingPackage is null for our own in-process calls (activity/service):
-        // always allow those; otherwise enforce the allowlist so random apps on
-        // the device can't spam positions (battery DoS) or steal bestmoves.
-        if (caller == null) return true
-        return caller in ALLOWED_CALLERS
     }
 
     override fun call(method: String, arg: String?, extras: android.os.Bundle?): android.os.Bundle? {
@@ -87,7 +87,7 @@ class BridgeProvider : ContentProvider() {
         val posAgo = EngineLoop.lastPositionAt.let { if (it <= 0) -1 else (now - it) / 1000 }
         val cursor = MatrixCursor(arrayOf("fen", "loopAgoSec", "posAgoSec", "engine", "spin"))
         cursor.addRow(
-            arrayOf(
+            arrayOf<Any?>(
                 EngineLoop.currentFen, loopAgo, posAgo, EngineLoop.engineState,
                 if (OverlayManager.isSpinning()) 1 else 0
             )

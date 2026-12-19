@@ -58,7 +58,12 @@ class MainHook : XposedModule() {
         if (!initialized.compareAndSet(false, true)) return
         BridgeAccess.context = context.applicationContext ?: context
         targetLoader = loader
-        BridgeClient.ensureStarted()
+        BridgeClient.ensureStarted {
+            // Resolve lazily on the socket thread. The companion can start later
+            // than the host, including after a framework hot reload.
+            if (frameworkProperties and io.github.libxposed.api.XposedInterface.PROP_CAP_REMOTE == 0L) null
+            else BridgeHandshake.decode(getRemotePreferences(BridgeHandshake.PREFS).getString(BridgeHandshake.KEY, null))
+        }
         val version = try {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(TARGET, 0).versionName ?: "版本未知"

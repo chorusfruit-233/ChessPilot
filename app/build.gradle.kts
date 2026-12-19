@@ -70,6 +70,8 @@ dependencies {
 }
 
 tasks.withType<Test>().configureEach {
+    inputs.file(rootProject.file("pc/pc_engine.py")).withPropertyName("pcEngine")
+        .withPathSensitivity(PathSensitivity.RELATIVE)
     // Running a second time with the native engine must not reuse skipped tests.
     providers.environmentVariable("STOCKFISH_BIN").orNull?.takeIf { it.isNotBlank() }?.let {
         inputs.file(it).withPropertyName("stockfishBinary").withPathSensitivity(PathSensitivity.NONE)

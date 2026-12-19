@@ -25,8 +25,8 @@ class AssistService : LifecycleService() {
         startForeground(Notify.NOTIF_ID, notification)
         OverlayManager.onPlay = { EngineLoop.playPendingBestmove() }
         OverlayManager.init(this)
-        BridgeServer.start()
         EngineLoop.start(applicationContext)
+        BridgeServer.start()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -40,8 +40,8 @@ class AssistService : LifecycleService() {
     }
 
     override fun onDestroy() {
-        EngineLoop.stop()
         BridgeServer.stop()
+        EngineLoop.stop()
         OverlayManager.onPlay = null
         OverlayManager.release()
         super.onDestroy()

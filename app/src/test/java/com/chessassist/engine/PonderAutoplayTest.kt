@@ -316,6 +316,11 @@ class PonderAutoplayTest {
         EngineLoop.onPosition(target, "w", "w", emptyList(), "first-game", GameEnd("RESIGNATION", "WIN"))
         assertTrue(commands().none { it.optString("t") == "bestmove" })
         assertNull(EngineLoop.snapshot().bestMove)
+        EngineLoop.onPosition(source, "b", "b", emptyList(), "first-game")
+        val finalBoard = EngineLoop.snapshot()
+        assertEquals(target, finalBoard.fen)
+        assertEquals("w", finalBoard.userColor)
+        assertTrue(finalBoard.gameResult.contains("胜利"))
 
         val next = FakeEngine()
         set(EngineLoop, "client", next)

@@ -482,6 +482,9 @@ object EngineLoop {
             // is a return to startpos. Current modules always send a game ID.
             val legacyStart = gameId == null && position.fen == STARTPOS_FEN && previous.fen != STARTPOS_FEN
             val priorEnd = if (newGame || legacyStart) null else previous.end
+            // A delayed render or reconnect cannot replace the final board. Still
+            // allow a later result (e.g. a confirmed outcome after checkmate).
+            if (priorEnd != null && position.end == null && previous.fen != null) return
             val end = position.end?.let { priorEnd?.followedBy(it) ?: it } ?: priorEnd
             val fen = position.fen ?: previous.fen.takeUnless { newGame }
             val user = chessColor(position.user) ?: previous.user.takeUnless { newGame || legacyStart }
@@ -610,7 +613,8 @@ object EngineLoop {
 
     /** Called by [BridgeServer] when the hook (re)connects over loopback TCP. */
     fun onHookConnected() = synchronized(pendingLock) {
-        note("对局端已连接（socket 在线）")
+        hookAdapterStatus = null
+        note("对局端已连接" + if (BridgeServer.hookVerified()) " · 已校验" else " · 兼容模式")
         changes.signal()
         // Hook process restarted (or first connect): its paint/confirm state is
         // gone while our dedupe keys persist. Force-resend so current arrows
@@ -643,7 +647,8 @@ object EngineLoop {
 
     private fun hookConnectionLine(): String {
         if (BridgeServer.hookConnected()) {
-            return listOfNotNull("已连接（socket 在线）", hookAdapterStatus).joinToString("\n")
+            val mode = if (BridgeServer.hookVerified()) "已校验" else "兼容模式"
+            return listOfNotNull("已连接（$mode）", hookAdapterStatus).joinToString("\n")
         }
         return if (lastPositionAt > 0) "上次收到局面：${ago(lastPositionAt)}"
         else "未连接（LSPosed 模块未上报局面）"
