@@ -24,7 +24,7 @@ class PonderAutoplayTest {
     private val target = "rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
     private val history = listOf("e2e4")
     private val main = FakeEngine()
-    private val ponder = FakeEngine()
+    private val ponder = main
     private var worker: Thread? = null
 
     private fun field(owner: Any, name: String) = owner.javaClass.getDeclaredField(name).apply { isAccessible = true }
@@ -39,14 +39,12 @@ class PonderAutoplayTest {
         BridgeSettings.ponderLimits = PonderLimits()
         BridgeSettings.backend = BridgeSettings.BACKEND_LOCAL
         set(EngineLoop, "client", main)
-        set(EngineLoop, "ponderClient", ponder)
         set(EngineLoop, "lastPonderHit", null)
         set(EngineLoop, "lastResultFromPonder", false)
         set(EngineLoop, "lastPonderMove", "e7e5")
         val initialPosition = get<Any>(EngineLoop, "pending").javaClass.getDeclaredConstructor()
             .apply { isAccessible = true }.newInstance()
         set(EngineLoop, "pending", initialPosition)
-        set(EngineLoop, "analysingClient", null)
         val session = PonderSession(source, "e7e5", history, startedAtNanos = System.nanoTime() - 1_000_000_000L)
         session.complete(BestMove("g1f3", "b8c6", 25, 18, positionFen = target))
         set(EngineLoop, "ponderSession", session)
@@ -319,12 +317,15 @@ class PonderAutoplayTest {
         assertTrue(commands().none { it.optString("t") == "bestmove" })
         assertNull(EngineLoop.snapshot().bestMove)
 
+        val next = FakeEngine()
+        set(EngineLoop, "client", next)
         EngineLoop.onPosition(target, "w", "w", emptyList(), "second-game")
         EngineLoop.onPosition(target, "w", "w", emptyList(), "first-game", GameEnd("CHECKMATE", "LOSS"))
         val command = waitForCommand()
         assertEquals("second-game", command.getString("game"))
         assertEquals("1", command.getString("autoplay"))
-        assertEquals(2, main.analyses.get())
+        assertEquals(1, main.analyses.get())
+        assertEquals(1, next.analyses.get())
         assertNull(EngineLoop.snapshot().gameStatus)
     }
 
@@ -377,7 +378,6 @@ class PonderAutoplayTest {
     @Test fun endingDuringPonderClearsItsCacheAndFutureGuesses() {
         EngineLoop.onPosition(source, "w", "b", history, "ponder-game")
         ponder.start()
-        set(EngineLoop, "ponderClient", ponder)
         set(EngineLoop, "lastPonderMove", "e7e5")
         val entered = CountDownLatch(1)
         val finished = CountDownLatch(1)
@@ -433,9 +433,9 @@ class PonderAutoplayTest {
         assertTrue(reloaded.canPlay(reloaded.gameId, target))
     }
 
-    @Test fun engineTerminalPositionSendsTheEndToTheHookForTheSameGame() {
-        main.analysisResult = BestMove("(none)", null, 0, isMate = true)
-        EngineLoop.onPosition(target, "w", "w", emptyList(), "engine-terminal")
+    @Test fun terminalPositionSendsTheEndToTheHookWithoutStartingSearch() {
+        val mate = "7k/6Q1/6K1/8/8/8/8/8 b - - 1 32"
+        EngineLoop.onPosition(mate, "w", "b", emptyList(), "engine-terminal")
         startWorker()
         val deadline = System.nanoTime() + 2_000_000_000L
         var end = commands().firstOrNull { it.optString("t") == "game_end" }
@@ -446,7 +446,9 @@ class PonderAutoplayTest {
         assertNotNull(end)
         assertEquals("CHECKMATE", end!!.getString("end"))
         assertEquals("engine-terminal", end.getString("game"))
-        assertEquals(target, end.getString("fen"))
+        assertEquals(mate, end.getString("fen"))
+        assertEquals("WIN", end.getString("outcome"))
+        assertEquals(0, main.analyses.get())
         assertTrue(commands().none { it.optString("t") == "bestmove" })
     }
 
@@ -731,6 +733,98 @@ class PonderAutoplayTest {
 
     // Layout read from the mapped Duolingo classes by StateBridge.
     private class NativeSetup(val a: String?, val b: List<NativeMove>, val c: Boolean)
+    @Test fun newBoardWakesTheOldOwnerAndDiscardsItsLateMove() {
+        val entered = CountDownLatch(1)
+        val wake = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val missed = "rnbqkbnr/pp1ppppp/8/2p5/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 2"
+        main.onWake = { wake.countDown() }
+        main.onAnalyse = {
+            if (main.analyses.get() == 1) {
+                entered.countDown()
+                check(release.await(3, TimeUnit.SECONDS))
+            }
+        }
+        EngineLoop.onPosition(target, "w", "w", history + "e7e5", "fast-game", rendered = true)
+        startWorker()
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            EngineLoop.onPosition(missed, "w", "w", history + "c7c5", "fast-game", rendered = true)
+            assertTrue(wake.await(1, TimeUnit.SECONDS))
+            assertTrue(main.currentFlag?.get() == true)
+            release.countDown()
+            assertEquals(missed, waitForCommand().getString("fen"))
+            assertEquals(2, main.analyses.get())
+            assertFalse(commands().any { it.optString("t") == "bestmove" && it.optString("fen") == target })
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test fun illegalPreparedMoveFallsBackEvenOnAnExactPredictionHit() {
+        get<PonderSession>(EngineLoop, "ponderSession").complete(
+            BestMove("e7e5", null, 200, 18, positionFen = target),
+        )
+        EngineLoop.onPosition(target, "w", "w", history + "e7e5", rendered = true)
+        startWorker()
+        val command = waitForCommand()
+        assertEquals("search", command.getString("source"))
+        assertEquals("b1c3", command.getString("move"))
+        assertEquals(1, main.analyses.get())
+    }
+
+    @Test fun invalidBoardParksWithoutASearchAndAValidFrameResumesIt() {
+        EngineLoop.onPosition(target + "\nquit", "w", "w", emptyList(), "invalid")
+        startWorker()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        while (EngineLoop.lastError == null && System.nanoTime() < deadline) Thread.sleep(5)
+        assertNotNull(EngineLoop.lastError)
+        assertEquals(0, main.analyses.get())
+        EngineLoop.onPosition(target, "w", "w", emptyList(), "invalid", rendered = true)
+        assertEquals(target, waitForCommand().getString("fen"))
+        assertNull(EngineLoop.lastError)
+    }
+
+    @Test fun serviceStopDoesNotJoinASlowEngineAndClearsTheBoard() {
+        val closeStarted = CountDownLatch(1)
+        val releaseClose = CountDownLatch(1)
+        val stopped = CountDownLatch(1)
+        main.onStopEngine = {
+            closeStarted.countDown()
+            releaseClose.await(4, TimeUnit.SECONDS)
+        }
+        EngineLoop.onPosition(target, "w", "w", emptyList(), "stopping", rendered = true)
+        startWorker()
+        waitForCommand()
+        val caller = Thread {
+            EngineLoop.stop()
+            stopped.countDown()
+        }.apply { start() }
+        try {
+            assertTrue(closeStarted.await(2, TimeUnit.SECONDS))
+            assertTrue("UI blocked by slow shutdown", stopped.await(1, TimeUnit.SECONDS))
+            assertNull(EngineLoop.currentFen)
+            assertEquals("-", EngineLoop.snapshot().fen)
+            assertNull(EngineLoop.snapshot().bestMove)
+            assertTrue(commands().none { it.optString("t") == "bestmove" })
+        } finally {
+            releaseClose.countDown()
+            caller.join(2000)
+        }
+    }
+
+    @Test fun stalemateEndsWithoutAnEngineReplyOrWaitingForOurTurn() {
+        val stale = "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"
+        EngineLoop.onPosition(stale, "w", "b", emptyList(), "stalemate", rendered = true)
+        startWorker()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+        while (EngineLoop.snapshot().gameResult.isEmpty() && System.nanoTime() < deadline) Thread.sleep(5)
+        assertEquals("和棋 · 逼和", EngineLoop.snapshot().gameResult)
+        assertEquals(0, main.analyses.get())
+        assertEquals(0, main.ponders.get())
+        assertTrue(commands().none { it.optString("t") in listOf("bestmove", "play", "ponder") })
+    }
+
     private class NativeFen(private val fen: String) { fun b() = fen }
     private class NativeMove(private val uci: String) { fun b() = uci }
     private class NativeFen1063(private val fen: String) { fun c() = fen }
@@ -750,6 +844,9 @@ class PonderAutoplayTest {
         var finalPonderReply: BestMove? = null
         var onStop: (() -> Unit)? = null
         var onAnalyse: (() -> Unit)? = null
+        var onWake: (() -> Unit)? = null
+        @Volatile var currentFlag: AtomicBoolean? = null
+        override fun wakeReader() { onWake?.invoke() }
         var onStopEngine: (() -> Unit)? = null
         var onPonder: ((AtomicBoolean, (BestMove) -> Unit) -> Unit)? = null
         var alternative: BestMove? = null
@@ -759,7 +856,10 @@ class PonderAutoplayTest {
         override fun isRunning() = live
         override fun start() { live = true }
         override fun stop() { live = false; onStopEngine?.invoke() }
-        override fun analyse(fen: String, movetimeMs: Long, depth: Int, searchMoves: List<String>): BestMove {
+        override fun analyse(
+            fen: String, movetimeMs: Long, depth: Int, searchMoves: List<String>, cancelled: AtomicBoolean,
+        ): BestMove {
+            currentFlag = cancelled
             analyses.incrementAndGet()
             onAnalyse?.invoke()
             if (searchMoves.isNotEmpty()) {

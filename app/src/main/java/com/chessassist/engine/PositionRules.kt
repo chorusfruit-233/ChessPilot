@@ -1,0 +1,81 @@
+package com.chessassist.engine
+
+import com.github.bhlangonijr.chesslib.Board
+
+/** Strict standard-chess inputs. Stockfish 19 exits on a malformed position. */
+internal object PositionRules {
+    private val uci = Regex("[a-h][1-8][a-h][1-8][qrbn]?")
+
+    fun isMove(value: String): Boolean = value.length in 4..5 && uci.matches(value) &&
+        (value[0] != value[2] || value[1] != value[3])
+
+    fun load(fen: String): Board? {
+        if (fen.length !in 20..110) return null
+        val parts = fen.split(' ')
+        if (parts.size != 6 || parts[1] != "w" && parts[1] != "b") return null
+        val rights = parts[2]
+        if (rights != "-" && (rights.length !in 1..4 || rights.any { it !in "KQkq" } ||
+                rights.toSet().size != rights.length)) return null
+        val ep = parts[3]
+        val epRank = if (parts[1] == "w") '6' else '3'
+        if (ep != "-" && (ep.length != 2 || ep[0] !in 'a'..'h' || ep[1] != epRank)) return null
+        if (!counter(parts[4], 32767) || !counter(parts[5], 100000)) return null
+
+        val count = IntArray(128)
+        var rank = 8
+        var file = 0
+        for (ch in parts[0]) {
+            when (ch) {
+                '/' -> {
+                    if (file != 8 || --rank < 1) return null
+                    file = 0
+                }
+                in '1'..'8' -> file += ch - '0'
+                in "PNBRQKpnbrqk" -> {
+                    if ((rank == 1 || rank == 8) && (ch == 'P' || ch == 'p')) return null
+                    count[ch.code]++
+                    file++
+                }
+                else -> return null
+            }
+            if (file > 8) return null
+        }
+        if (rank != 1 || file != 8) return null
+        for (pieces in SIDES) {
+            if (count[pieces[0].code] != 1) return null
+            var pawns = count[pieces[1].code]
+            for (i in 2..5) {
+                val initial = if (i == 2) 1 else 2
+                pawns += (count[pieces[i].code] - initial).coerceAtLeast(0)
+            }
+            if (pawns > 8) return null
+        }
+        return try {
+            val board = Board().apply { loadFromFen(fen) }
+            val us = board.sideToMove
+            if (board.squareAttackedBy(board.getKingSquare(us.flip()), us) != 0L) null else board
+        } catch (_: RuntimeException) {
+            null
+        }
+    }
+
+    private val SIDES = arrayOf("KPQRBN", "kpqrbn")
+    private fun counter(value: String, max: Int): Boolean =
+        value.length in 1..6 && value.all { it in '0'..'9' } && value.toInt() <= max
+}
+
+/** Worker-confined snapshot. Validate every transport's answer against the
+ * actual board, including prepared replies and underpromotions. */
+internal class CheckedPosition(val fen: String, val board: Board) {
+    private val legal = board.legalMoves().associateBy { it.toString() }
+    val terminal get() = legal.isEmpty()
+
+    fun after(uci: String): String? {
+        val move = legal[uci] ?: return null
+        if (!board.doMove(move)) return null
+        return try { board.fen } finally { board.undoMove() }
+    }
+
+    fun accepts(result: BestMove): Boolean =
+        result.uci in legal && (result.positionFen == null || PonderSession.samePosition(result.positionFen, fen))
+}

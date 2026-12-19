@@ -45,8 +45,8 @@ android {
             isMinifyEnabled = false
         }
     }
-    // Worker/bridge JVM regressions stub Android logging/UI only; engine backends
-    // are explicit fakes and outgoing autoplay JSON uses a real JSON implementation.
+    // The bridge tests stub Android logging and UI. CI also runs the UCI
+    // client against a native Stockfish build via STOCKFISH_BIN.
     testOptions.unitTests.isReturnDefaultValues = true
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -67,4 +67,11 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
     testImplementation("io.github.libxposed:api:102.0.0")
+}
+
+tasks.withType<Test>().configureEach {
+    // Running a second time with the native engine must not reuse skipped tests.
+    providers.environmentVariable("STOCKFISH_BIN").orNull?.takeIf { it.isNotBlank() }?.let {
+        inputs.file(it).withPropertyName("stockfishBinary").withPathSensitivity(PathSensitivity.NONE)
+    }
 }

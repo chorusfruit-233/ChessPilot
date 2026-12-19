@@ -183,7 +183,9 @@ class RemoteEngineClient : EngineClient {
 
     // ------------------------------------------------------- EngineClient
 
-    override fun analyse(fen: String, movetimeMs: Long, depth: Int, searchMoves: List<String>): BestMove? {
+    override fun analyse(
+        fen: String, movetimeMs: Long, depth: Int, searchMoves: List<String>, cancelled: AtomicBoolean,
+    ): BestMove? {
         if (!isRunning()) return null
         // Light shape check (server re-checks strictly): never waste a
         // round-trip + server movetime on junk.

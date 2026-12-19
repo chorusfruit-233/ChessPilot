@@ -11,6 +11,8 @@ internal class PonderSession(
     history: List<String>,
     val limits: PonderLimits = PonderLimits(),
     private val startedAtNanos: Long = System.nanoTime(),
+    val engine: EngineClient? = null,
+    private val expectedFen: String? = null,
 ) {
     @Volatile private var history = history.toList()
     val stopFlag = AtomicBoolean(false)
@@ -88,7 +90,8 @@ internal class PonderSession(
 
     @Synchronized fun matches(fen: String, moves: List<String>): Boolean {
         if (cancelled) return false
-        val target = result?.positionFen
+        val target = result?.positionFen ?: expectedFen
+        if (expectedFen != null && !samePosition(expectedFen, fen)) return false
         val targetMatches = target != null && samePosition(target, fen)
         if (target != null && !targetMatches) return false
         // When a lesson omits move history, the engine's exact target position
