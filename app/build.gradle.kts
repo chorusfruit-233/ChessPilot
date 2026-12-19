@@ -64,10 +64,10 @@ dependencies {
     // R8 needs the host ABI as a library input. It stays out of the APK.
     compileOnly("io.github.libxposed:api:102.0.0")
     implementation("com.github.bhlangonijr:chesslib:1.3.6")
-    implementation("org.apache.commons:commons-lang3:3.18.0")
+    implementation("org.apache.commons:commons-lang3:3.22.0")
     implementation("io.github.libxposed:service:102.0.0")
     testImplementation("junit:junit:4.13.2")
-    testImplementation("org.json:json:20240303")
+    testImplementation("org.json:json:20261213")
     testImplementation("io.github.libxposed:api:102.0.0")
 }
 
