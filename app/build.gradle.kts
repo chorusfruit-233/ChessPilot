@@ -2,6 +2,9 @@ plugins {
     id("com.android.application")
 }
 
+// Keep the production artifact ARM64-only, even during emulator tests.
+val emulatorDebug = providers.gradleProperty("chesspilotEmulator").orNull == "true"
+
 android {
     namespace = "com.chessassist"
     compileSdk = 37
@@ -13,10 +16,6 @@ android {
         targetSdk = 36
         versionCode = 18
         versionName = "0.7.0"
-        ndk {
-            // Stockfish builds for arm64 (NNUE needs NEON); armeabi-v7a optional but slow.
-            abiFilters += listOf("arm64-v8a")
-        }
         externalNativeBuild {
             cmake {
                 cppFlags += "-O3"
@@ -41,7 +40,11 @@ android {
     }
 
     buildTypes {
+        debug {
+            ndk { abiFilters += if (emulatorDebug) "x86_64" else "arm64-v8a" }
+        }
         release {
+            ndk { abiFilters += "arm64-v8a" }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
