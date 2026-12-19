@@ -69,10 +69,10 @@ class ArrowPainter(private val remap: Remap) {
             val backoffMs = (5_000L * (streak - 2)).coerceAtMost(15_000L)
             if (isBest) {
                 BridgePublisher.lastBestAttemptAt =
-                    System.currentTimeMillis() + backoffMs - BEST_RETRY_MS
+                    BridgePublisher.monotonicMs() + backoffMs - BEST_RETRY_MS
             } else {
                 BridgePublisher.lastPonderAttemptAt =
-                    System.currentTimeMillis() + backoffMs - PREDICT_RETRY_MS
+                    BridgePublisher.monotonicMs() + backoffMs - PREDICT_RETRY_MS
             }
         }
     }
@@ -127,7 +127,7 @@ class ArrowPainter(private val remap: Remap) {
         if (BridgePublisher.ponderConfirmedFen == fen &&
             BridgePublisher.ponderConfirmedMove == move
         ) return // already on the board
-        val now = System.currentTimeMillis()
+        val now = BridgePublisher.monotonicMs()
         if (now - BridgePublisher.lastPonderAt > PREDICT_MAX_AGE_MS) return
         if (now - BridgePublisher.lastPonderAttemptAt < PREDICT_RETRY_MS) return
         BridgePublisher.lastPonderAttemptAt = now
@@ -156,7 +156,7 @@ class ArrowPainter(private val remap: Remap) {
         if (BridgePublisher.bestConfirmedFen == fen &&
             BridgePublisher.bestConfirmedMove == move
         ) return // already on the board
-        val now = System.currentTimeMillis()
+        val now = BridgePublisher.monotonicMs()
         if (now - BridgePublisher.lastBestMoveAt > BEST_MAX_AGE_MS) return
         if (now - BridgePublisher.lastBestAttemptAt < BEST_RETRY_MS) return
         BridgePublisher.lastBestAttemptAt = now
@@ -198,13 +198,8 @@ class ArrowPainter(private val remap: Remap) {
         mainHandler.post { drawOnMain(uciMove, from, to, colorName = PREDICTION_COLOR, fen = fen) }
     }
 
-    // Renderer pokes (clear + s()) landing mid-animation are the prime suspect for
-    // wedging Duolingo's board state machine (manual AND auto stuck; auto more, since
-    // it also taps). So draws wait for a quiet moment: no hook trigger for a short
-    // window, with a hard cap so a constantly-ticking board still gets its arrow.
-    private val QUIET_MS = 250L
-    private val QUIET_CAP_MS = 1200L
-
+    // A new board still gets its animation guard. A repeating render on
+    // the same board must not push the deadline farther into the future.
     private fun drawOnMain(
         uciMove: String, from: String, to: String,
         waitedMs: Long = 0, colorName: String = "YELLOW", fen: String? = null,
@@ -215,9 +210,9 @@ class ArrowPainter(private val remap: Remap) {
             BridgePublisher.lastPonderMove == uciMove && BridgePublisher.lastPonderFen == fen
         }
         if (!current || BridgePublisher.lastAnalyzedFen != fen) return
-        val sinceTrigger = System.currentTimeMillis() - BridgePublisher.lastTriggerAt
-        if (sinceTrigger < QUIET_MS && waitedMs < QUIET_CAP_MS) {
-            mainHandler.postDelayed({ drawOnMain(uciMove, from, to, waitedMs + 300, colorName, fen) }, 300)
+        val delay = BridgePublisher.remainingPaintDelay()
+        if (delay > 0 && waitedMs == 0L) {
+            mainHandler.postDelayed({ drawOnMain(uciMove, from, to, delay, colorName, fen) }, delay)
             return
         }
         val controller = BridgeAccess.boardController ?: run {
@@ -309,7 +304,9 @@ class ArrowPainter(private val remap: Remap) {
         if (Looper.myLooper() == Looper.getMainLooper()) {
             clearNow(controller)
         } else {
-            mainHandler.post { clearNow(BridgeAccess.boardController ?: return@post) }
+            mainHandler.post {
+                if (BridgeAccess.boardController === controller) clearNow(controller)
+            }
         }
     }
 

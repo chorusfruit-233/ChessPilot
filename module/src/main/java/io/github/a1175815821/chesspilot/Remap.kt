@@ -6,6 +6,7 @@ import org.luckypray.dexkit.DexKitBridge
 import org.luckypray.dexkit.wrap.DexField
 import org.luckypray.dexkit.wrap.DexMethod
 import java.io.File
+import java.lang.ref.WeakReference
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.security.MessageDigest
@@ -115,20 +116,17 @@ object BridgeAccess {
         boardController = null
         boardColor = null
         lastState = null
-        riveView = null
-        riveCandidates = emptyList()
     }
     @Volatile var context: Context? = null
-    @Volatile var boardController: Any? = null
+    // The host owns the controller and its view tree.
+    @Volatile private var owner: WeakReference<Any>? = null
+    var boardController: Any?
+        get() = owner?.get()
+        set(value) { owner = value?.let { WeakReference(it) } }
     /** Native board orientation for converting squares to positions in the view. */
     @Volatile var boardColor: String? = null
 
     /** Latest rendered ChessGameState instance (type `Object` — resolved dynamically). */
     @Volatile var lastState: Any? = null
 
-    /** The RiveAnimationView inside the board controller (set by MainHook when found). */
-    @Volatile var riveView: android.view.View? = null
-
-    /** All View candidates discovered in the controller (see RiveViewFinder). */
-    @Volatile var riveCandidates: List<Pair<String, android.view.View>> = emptyList()
 }

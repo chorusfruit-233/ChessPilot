@@ -690,6 +690,30 @@ class PonderAutoplayTest {
         }
     }
 
+    @Test fun renderStormAndHistoryCorrectionsDoNotDeferTheArrow() {
+        val board = StateBridge()
+        val owner = Any()
+        val model = NativeSetup(source, emptyList(), false)
+        val state = NativeState(NativeFen(source), model, NativeColor.WHITE, NativeColor.BLACK, emptyList())
+        board.onBoardSetup(owner, model = model, liveState = state)
+        set(BridgePublisher, "boardChangedAt", 10L)
+        repeat(1000) { board.onGameState(state, "render") }
+        board.onGameState(NativeState(NativeFen(source), model, NativeColor.WHITE, NativeColor.BLACK,
+            listOf(NativeMove("e2e4"))), "render")
+        assertEquals(10L, get<Long>(BridgePublisher, "boardChangedAt"))
+        board.onFen(NativeFen(target))
+        assertNotEquals(10L, get<Long>(BridgePublisher, "boardChangedAt"))
+    }
+
+    @Test fun delayedViewModelSnapshotCannotOverwriteADifferentGame() {
+        val board = StateBridge()
+        board.onBoardSetup(Any(), model = NativeSetup(source, emptyList(), false))
+        val previous = board.gameId
+        board.onBoardSetup(Any(), model = NativeSetup(target, emptyList(), true))
+        board.acceptExternalFen(source, previous)
+        assertEquals(target, board.lastFen)
+    }
+
     @Test fun renderedBoardConfirmsAConstructorSnapshotOnce() {
         val board = StateBridge()
         val owner = Any()
@@ -702,10 +726,17 @@ class PonderAutoplayTest {
         board.onRenderedState(owner, state)
         val live = get<JSONObject>(BridgeClient, "lastSnapshot")
         assertTrue(live.getBoolean("rendered"))
+        // A view model may still hold an unrelated stored position.
+        board.acceptExternalFen(target)
+        assertEquals(source, board.lastFen)
         board.onFen(NativeFen(source))
         assertSame(live, get<JSONObject>(BridgeClient, "lastSnapshot"))
         board.onFen(NativeFen(target))
         assertFalse(get<JSONObject>(BridgeClient, "lastSnapshot").optBoolean("rendered"))
+        // Even the same live instance supersedes tentative FENs immediately.
+        assertTrue(board.onRenderedState(owner, state))
+        assertEquals(source, board.lastFen)
+        assertTrue(get<JSONObject>(BridgeClient, "lastSnapshot").getBoolean("rendered"))
     }
 
     @Test fun unconfirmedFrameReplacedBeforeSettlingDoesNotReachSearch() {
