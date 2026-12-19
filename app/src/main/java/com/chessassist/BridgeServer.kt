@@ -214,7 +214,10 @@ object BridgeServer {
         push(JSONObject().apply { put("t", "clearponder"); put("game", gameId) })
     }
 
-    /** Semi-auto: user tapped the banner button — play this exact (move, fen). */
+    fun pushCancelPlay(fen: String, gameId: String?) {
+        push(JSONObject().put("t", "cancelplay").put("fen", fen).put("game", gameId))
+    }
+
     fun pushPlay(move: String, fen: String, autoplayDelayMs: Long, gameId: String?) {
         push(JSONObject().apply {
             put("t", "play")
@@ -258,13 +261,13 @@ object BridgeServer {
             val old = synchronized(connections) {
                 if (gen != serverGen || !running.get() || authKey !== key) return
                 val previous = active
+                EngineLoop.onHookConnected(verified)
                 synchronized(sendLock) {
                     // Never migrate a queued autoplay to a new hook connection.
                     pendingQueue.clear()
                     active = session
                 }
                 lastHookSeenAt = System.currentTimeMillis()
-                EngineLoop.onHookConnected()
                 if (first.optString("t") != "hello") handleFrame(first)
                 previous?.socket
             }
@@ -281,7 +284,10 @@ object BridgeServer {
         } finally {
             synchronized(connections) {
                 clients.remove(socket)
-                if (active?.socket === socket) active = null
+                if (active?.socket === socket) {
+                    active = null
+                    EngineLoop.onHookDisconnected()
+                }
             }
             socket.closeQuietly()
         }

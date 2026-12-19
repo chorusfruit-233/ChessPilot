@@ -558,9 +558,46 @@ class PonderAutoplayTest {
         assertPreparedAutoplay(waitForCommand())
     }
 
+    @Test fun aReconnectionWaitsForTheBoardAndRepaintsWithoutPlayingAgain() {
+        EngineLoop.onPosition(target, "w", "w", history + "e7e5", rendered = true)
+        startWorker()
+        val best = waitForCommand()
+        assertPreparedAutoplay(best)
+        assertTrue(EngineLoop.snapshot().autoDispatched)
+        EngineLoop.onHookDisconnected()
+        assertTrue(EngineLoop.snapshot().awaitingBoard)
+        EngineLoop.playPendingBestmove()
+        EngineLoop.onHookConnected(verified = true)
+        assertNull(EngineLoop.snapshot().bestMove)
+        assertTrue(commands().none { it.getString("t") in listOf("bestmove", "play") })
+        EngineLoop.onPosition(target, "w", "w", history + "e7e5", rendered = true)
+        val replay = waitForCommand()
+        assertEquals("0", replay.getString("autoplay"))
+        assertEquals(best.getString("move"), replay.getString("move"))
+        assertFalse(EngineLoop.snapshot().autoDispatched)
+        assertFalse(EngineLoop.snapshot().awaitingBoard)
+        assertEquals(0, main.analyses.get())
+        assertTrue(commands().none { it.optString("autoplay") == "1" || it.getString("t") == "play" })
+    }
+
+    @Test fun turningOffAutoDiscardsQueuedMovesAndCancelsTheDelayedTap() {
+        EngineLoop.onPosition(target, "w", "w", history + "e7e5", rendered = true)
+        startWorker()
+        assertPreparedAutoplay(waitForCommand())
+        BridgeSettings.autoPlayEnabled = false
+        EngineLoop.cancelAutoplay()
+        val cancel = commands().single { it.getString("t") == "cancelplay" }
+        assertEquals(target, cancel.getString("fen"))
+        assertFalse(EngineLoop.snapshot().autoDispatched)
+        assertTrue(commands().none { it.optString("autoplay") == "1" })
+        assertEquals("0", waitForCommand().getString("autoplay"))
+        EngineLoop.playPendingBestmove()
+        assertEquals("g1f3", commands().single { it.getString("t") == "play" }.getString("move"))
+    }
+
     @Test fun staleTurnMetadataCannotReplaceThePreparedSession() {
         EngineLoop.onPosition(target, "w", "b", history + "e7e5")
-        assertEquals("w", get<String?>(EngineLoop, "lastTurnColor"))
+        assertEquals("w", get<String?>(get<Any>(EngineLoop, "pending"), "turn"))
         startWorker()
         Thread.sleep(500) // Correction arrives after the settle interval.
         EngineLoop.onPosition(target, "w", "w", history + "e7e5")

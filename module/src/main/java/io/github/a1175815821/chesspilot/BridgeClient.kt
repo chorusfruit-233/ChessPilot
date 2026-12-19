@@ -220,7 +220,11 @@ object BridgeClient {
                     lastFailure = now
                 }
             } finally {
+                val wasConnected = out != null
                 out = null
+                // A delayed destination tap must not run after the service
+                // has been stopped or the companion connection has died.
+                if (wasConnected && HookRuntime.active) CommandLoop.cancelPendingMove()
                 socket?.wakeIo()
                 synchronized(writeLock) { try { socket?.close() } catch (_: Exception) {} }
                 queue.clear()

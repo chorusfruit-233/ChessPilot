@@ -379,6 +379,7 @@ class MainActivity : Activity() {
             BridgeSettings.autoPlayEnabled) { on ->
             if (restoringSettings) return@switchRow
             BridgeSettings.autoPlayEnabled = on
+            if (!on) EngineLoop.cancelAutoplay()
             BridgeSettings.save(this@MainActivity)
             autoRow.captionTv.setTextColor(if (on) ChessMath.C_MID else Ui.T3)
             syncFuncPreview()
@@ -611,9 +612,10 @@ class MainActivity : Activity() {
         val opponent = hasBoard && s.userColor != null && !ourTurn
         val ready = s.bestMove != null
         val active = s.serviceRunning && hasBoard && s.gameStatus == null
-        val auto = BridgeSettings.autoPlayEnabled && ourTurn && ready
+        val auto = s.autoDispatched
         moveCap.showText(when {
             s.gameStatus != null -> "本局结果"
+            s.awaitingBoard -> "$side · 上次局面"
             !hasBoard -> if (s.connected) "对局端已连接" else "对局助手"
             s.fromPonder -> "$side · 预判命中"
             auto -> "$side · 自动走棋"
@@ -623,6 +625,7 @@ class MainActivity : Activity() {
         })
         bestMoveTv.showText(when {
             s.gameStatus != null -> s.gameStatus
+            s.awaitingBoard -> if (s.connected) "同步棋盘" else "等待重连"
             s.bestMove != null -> s.bestMove
             !s.serviceRunning -> "准备就绪"
             s.error != null -> "需要检查"
@@ -638,6 +641,7 @@ class MainActivity : Activity() {
             !s.serviceRunning -> "启动服务后打开多邻国"
             s.error != null -> "展开连接与诊断查看详情"
             !s.connected -> "等待多邻国模块连接"
+            s.awaitingBoard -> "收到新局面后继续分析"
             !hasBoard -> "进入棋局后自动识别"
             opponent -> if (BridgeSettings.ponderEnabled) "极限思考已开启" else "轮到你时自动分析"
             else -> if (remote) "电脑引擎正在计算" else "正在分析当前棋盘"
@@ -652,7 +656,7 @@ class MainActivity : Activity() {
         })
         bestSub.visibility = if (bestSub.text.isEmpty()) View.GONE else View.VISIBLE
         board.setFen(s.fen, s.userColor, s.bestMove)
-        val showForecast = active && BridgeSettings.ponderEnabled && (opponent || s.ponderLine.startsWith("预测"))
+        val showForecast = active && !s.awaitingBoard && BridgeSettings.ponderEnabled && (opponent || s.ponderLine.startsWith("预测"))
         forecast.visibility = if (showForecast) View.VISIBLE else View.GONE
         if (showForecast) forecast.showText(s.ponderLine)
 
