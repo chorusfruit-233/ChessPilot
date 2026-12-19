@@ -14,6 +14,8 @@ foreach(variant IN ITEMS armv8 armv8_dotprod)
     set(target sf_${variant})
     add_library(${target} OBJECT ${SF_SOURCES})
     target_include_directories(${target} PRIVATE ${SF_SRC} ${SF_SRC}/nnue)
+    # Use the same specialization before any translation unit sees Engine.
+    target_precompile_headers(${target} PRIVATE android_network.h)
     target_compile_definitions(${target} PRIVATE
         UNIVERSAL_BINARY Stockfish=Stockfish_${variant}
         # Stockfish selects its bitboard and NNUE kernels via this Makefile
@@ -29,8 +31,10 @@ foreach(variant IN ITEMS armv8 armv8_dotprod)
     endif()
 
     set(bundle ${CMAKE_CURRENT_BINARY_DIR}/${variant}.o)
+    # CMake 3.22 also lists the Clang .pch as an object for OBJECT libraries.
+    set(objects "$<FILTER:$<TARGET_OBJECTS:${target}>,INCLUDE,[.]o$>")
     add_custom_command(OUTPUT ${bundle}
-        COMMAND ${CMAKE_LINKER} -r -o ${bundle} $<TARGET_OBJECTS:${target}>
+        COMMAND ${CMAKE_LINKER} -r -o ${bundle} "${objects}"
         COMMAND ${CMAKE_OBJCOPY} -R .group ${bundle}
         COMMAND ${CMAKE_OBJCOPY} --rename-section .init_array=${variant}_init ${bundle}
         COMMAND ${CMAKE_OBJCOPY} --set-section-flags ${variant}_init=alloc,data ${bundle}
