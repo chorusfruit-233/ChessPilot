@@ -13,6 +13,7 @@ Legacy clients retrieve it via ponderhit. Results echo the original search id.
 Connect only on a trusted LAN. See README.md for resource and access settings.
 """
 import argparse
+from contextlib import suppress
 import hashlib
 import json
 import os
@@ -282,6 +283,10 @@ class Engine:
             proc = self.proc = subprocess.Popen(
                 [self.binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1,
+                # Ctrl+C belongs to the server. Give it a chance to stop the
+                # reader and reap each child with a normal UCI quit first.
+                start_new_session=os.name == "posix",
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
             )
             uci, ready = threading.Event(), threading.Event()
             self.reader = threading.Thread(target=self._read_loop, args=(proc, uci, ready),
@@ -311,17 +316,22 @@ class Engine:
             if proc is None:
                 return
             try:
-                proc.stdin.write("quit\n")
-                proc.stdin.flush()
-                proc.wait(timeout=1)
+                if proc.poll() is None:
+                    proc.stdin.write("quit\n")
+                    proc.stdin.flush()
+                    proc.wait(timeout=1)
             except (OSError, ValueError, subprocess.TimeoutExpired):
-                proc.kill()
+                with suppress(ProcessLookupError):
+                    proc.kill()
                 proc.wait(timeout=3)
             finally:
                 if self.reader is not threading.current_thread():
                     self.reader.join(timeout=1)
-                proc.stdin.close()
-                proc.stdout.close()
+                # A killed engine can also break the implicit flush in close().
+                # Always release both pipe handles, even on that path.
+                for pipe in (proc.stdin, proc.stdout):
+                    with suppress(OSError, ValueError):
+                        pipe.close()
 
     def restart(self):
         self.start()
