@@ -21,6 +21,22 @@ internal class PonderSession(
     @Volatile var result: BestMove? = null
         private set
     private var completed: BestMove? = null
+    private var checkedContinuation = false
+    @Volatile var continuation: BestMove? = null
+        private set
+
+    /** Only spend the existing draw-check budget once, after the full
+     * prediction budget has been met and while it is still their turn. */
+    @Synchronized fun beginContinuation(): BestMove? {
+        if (checkedContinuation || stopFlag.get()) return null
+        val best = readyResult() ?: return null
+        checkedContinuation = true
+        return best
+    }
+
+    @Synchronized fun rememberContinuation(alternative: BestMove) {
+        if (!stopFlag.get()) continuation = alternative
+    }
 
     /** Only the reader owns the stream. Wake the board worker on a new
      * principal variation (rate-limited) and always on reader completion,
@@ -99,6 +115,7 @@ internal class PonderSession(
         cancelled = true
         stopFlag.set(true)
         completed = null
+        continuation = null
         result = null
     }
 
@@ -110,6 +127,8 @@ internal class PonderSession(
         if (!cancelled && this.fen == fen && moves.size > history.size &&
             history.indices.all { moves[it].equals(history[it], ignoreCase = true) }) {
             history = moves.toList()
+            checkedContinuation = false
+            continuation = null
         }
     }
 

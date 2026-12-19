@@ -94,6 +94,20 @@ internal class CheckedPosition(val fen: String, val board: Board) {
         return try { board.fen } finally { board.undoMove() }
     }
 
+    /** Independent board for a possible reply. Preserve the verified suffix
+     * so a repeat after the opponent's prediction is visible to both checks. */
+    fun project(uci: String): CheckedPosition? {
+        val move = legal[uci] ?: return null
+        val next = board.clone()
+        if (!next.doMove(move)) return null
+        val forecast = CheckedPosition(next.fen, next)
+        val previous = line
+        if (next.halfMoveCounter > 0 && (previous?.moves?.size ?: 0) < 100) {
+            forecast.line = PlayedLine(previous?.root ?: fen, previous?.moves.orEmpty() + uci, forecast.fen)
+        }
+        return forecast
+    }
+
     fun accepts(result: BestMove): Boolean =
         result.uci in legal && (result.positionFen == null || PonderSession.samePosition(result.positionFen, fen))
 }

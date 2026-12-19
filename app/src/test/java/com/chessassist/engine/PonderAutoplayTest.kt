@@ -585,6 +585,81 @@ class PonderAutoplayTest {
         assertTrue("e7e5" in main.restricted)
     }
 
+    private fun startBlackAlternative(): PonderSession {
+        val before = "rnbqkb1r/pppppppp/5n2/8/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 2 2"
+        val session = PonderSession(before, "f3g1", cycle.dropLast(1),
+            startedAtNanos = System.nanoTime() - 1_000_000_000L)
+        session.complete(BestMove("f6g8", null, 0, 18, positionFen = cycleFen))
+        set(EngineLoop, "ponderSession", session)
+        set(EngineLoop, "lastPonderMove", "f3g1")
+        main.alternative = BestMove("e7e5", "g1f3", 10, 16, positionFen = cycleFen)
+        EngineLoop.onPosition(before, "b", "w", cycle.dropLast(1), rendered = true)
+        startWorker()
+        return session
+    }
+
+    private fun prepareBlackAlternative(): PonderSession {
+        val session = startBlackAlternative()
+        val limit = System.nanoTime() + 2_000_000_000L
+        while (session.continuation == null && System.nanoTime() < limit) Thread.sleep(5L)
+        assertEquals("No prepared alternative", "e7e5", session.continuation?.uci)
+        assertTrue("e7e5" in main.restricted)
+        assertEquals(1, main.analyses.get())
+        assertTrue(commands().none { it.optString("t") == "bestmove" })
+        return session
+    }
+
+    @Test fun clockDeficitOnHitCancelsTheOptionalSearchAndDiscardsItsLateAnswer() {
+        val entered = CountDownLatch(1)
+        val wake = CountDownLatch(1)
+        main.onWake = { wake.countDown() }
+        main.onAnalyse = {
+            entered.countDown()
+            check(wake.await(3, TimeUnit.SECONDS))
+        }
+        startBlackAlternative()
+        try {
+            assertTrue(entered.await(3, TimeUnit.SECONDS))
+            deliverCycle(4000)
+            assertTrue(wake.await(1, TimeUnit.SECONDS))
+            val command = waitForCommand()
+            assertTrue(main.currentFlag?.get() == true)
+            assertEquals("f6g8", command.getString("move"))
+            assertEquals("ponder", command.getString("source"))
+            assertEquals(1, main.analyses.get())
+        } finally {
+            wake.countDown()
+        }
+    }
+
+    @Test fun preparesAlternativeOnOpponentClockAndAvoidsASecondSearch() {
+        prepareBlackAlternative()
+        deliverCycle(9000)
+        val command = waitForCommand()
+        assertEquals("e7e5", command.getString("move"))
+        assertEquals("ponder", command.getString("source"))
+        assertEquals(1, main.analyses.get())
+    }
+
+    @Test fun aPreparedDrawAlternativeAlsoSurvivesBackendLoss() {
+        prepareBlackAlternative()
+        main.stop()
+        deliverCycle(9000)
+        val command = waitForCommand()
+        assertEquals("e7e5", command.getString("move"))
+        assertEquals("ponder", command.getString("source"))
+        assertEquals(1, main.analyses.get())
+    }
+
+    @Test fun losesTimeLeadAndRevertsToTheOriginalPreparedReply() {
+        prepareBlackAlternative()
+        deliverCycle(4000)
+        val command = waitForCommand()
+        assertEquals("f6g8", command.getString("move"))
+        assertEquals("ponder", command.getString("source"))
+        assertEquals(1, main.analyses.get())
+    }
+
     @Test fun correctedHistoryReachesTheWorkerAndUsesThePreparedAutoplay() {
         // The FEN constructor fires before ChessGameState owns the new history.
         BridgePublisher.publishSnapshot(target, "w", "w", history)
@@ -594,6 +669,14 @@ class PonderAutoplayTest {
         EngineLoop.onPosition(message.getString("fen"), "w", "w", message.getString("moves").split(' '))
         startWorker()
         assertPreparedAutoplay(waitForCommand())
+    }
+
+    @Test fun completedHitSurvivesBackendLossWithoutStartingAnotherEngine() {
+        main.stop()  // The remote server went away after delivering bestmove.
+        EngineLoop.onPosition(target, "w", "w", history + "e7e5", rendered = true)
+        startWorker()
+        assertPreparedAutoplay(waitForCommand())
+        assertTrue(EngineLoop.recentEvents().takeLast(2).none { "引擎错误" in it })
     }
 
     @Test fun exactTargetWithHistoryStillOnePlyBehindUsesPreparedAutoplay() {

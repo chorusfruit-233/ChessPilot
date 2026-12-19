@@ -9,6 +9,7 @@ internal object DrawPolicy {
     fun choose(
         fen: String, moves: List<String>, user: String?, clocks: MatchClocks?, best: BestMove,
         now: () -> Long, recentFens: List<String> = emptyList(), position: CheckedPosition? = null,
+        prepared: BestMove? = null,
         search: (List<String>, Long) -> BestMove?,
     ): BestMove {
         val turn = fen.substringAfter(' ').substringBefore(' ')
@@ -43,9 +44,11 @@ internal object DrawPolicy {
             return best
         }
         if (alternatives.isEmpty()) return best
-        val budget = minOf(600L, lead() / 2)
-        if (budget < 50) return best
-        val alternative = search(alternatives, budget) ?: return best
+        val alternative = prepared?.takeIf { it.uci in alternatives } ?: run {
+            val budget = minOf(600L, lead() / 2)
+            if (budget < 50) return best
+            search(alternatives, budget) ?: return best
+        }
         // Older PC servers may ignore searchMoves. Never publish an unverified
         // reply, trade a draw for a losing line, or spend a lead we no longer have.
         if (alternative.uci !in alternatives || !competitive(alternative) || lead() <= 0) return best
