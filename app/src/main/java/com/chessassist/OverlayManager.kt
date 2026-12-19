@@ -1,490 +1,324 @@
 package com.chessassist
 
-import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.drawable.GradientDrawable
+import android.hardware.display.DisplayManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
+import android.text.TextUtils
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.WindowManager.LayoutParams
 import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.chessassist.engine.ChessMath
 import com.chessassist.engine.EngineLoop
 import com.chessassist.ui.Ui
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 /**
- * Companion-side overlay: persistent dark status banner (top center by default).
- * 设计系统 v1.0 视觉（见 docs/design/DESIGN_SYSTEM.md §4.8）：92% 不透明深底、
- * 20dp 圆角、hairline 描边、金色 spinner、全圆角 pill 走棋按钮、入场动画。
- *
- * Layout (horizontal): [mode badge? | spinner | title+winrate column | play button].
- * Berserk mode adds a red border + 狂暴 badge; an active REMOTE backend adds a
- * green border + 算力 badge instead (remote wins when both apply — berserk
- * only configures the local engine, which idles while remote serves).
- * Style only — text prefixes are never touched, guards depend on them.
- * - Container: dark translucent rounded rect, draggable (position persisted).
- * - Win-rate line recolors live (green/yellow/red).
- * - Play button is the ONLY tap target (banner body never consumes taps):
- *   enabled + "走棋" in manual mode with a fresh bestmove, disabled + "自动"
- *   in auto mode, disabled otherwise. Tapping it plays via EngineLoop.
- * - Spinner shows while auto mode is actively working a position.
- *
- * NOTE: the companion cannot see Duolingo's pixels (no MediaProjection in this design —
- * that's deliberate: no screenshots as primary or fallback). Without board coordinates
- * this overlay can only show text, never arrows.
- *
- * The *precise* arrow is drawn by the hook process (ArrowPainter via cl5.s(...)), which
- * has the live Rive view.
+ * The foreground service owns one small model. Attach a view only while
+ * permitted and outside the control screen. Keep the last update even when
+ * Android has not yet granted overlay permission. Never retain an Activity.
  */
 object OverlayManager {
-
     private val main = Handler(Looper.getMainLooper())
-    private var wm: WindowManager? = null
-    private var lp: WindowManager.LayoutParams? = null
-    private var root: LinearLayout? = null
-    private var titleTv: TextView? = null
-    private var detailTv: TextView? = null
-    private var playBtn: Button? = null
-    private var spinner: SpinView? = null
-    private var modeBadge: TextView? = null
-    private var bgDrawable: GradientDrawable? = null
-    private var playBgOn: GradientDrawable? = null
-    private var playBgOff: GradientDrawable? = null
-    private var added = false
-    @Volatile private var initScheduled = false
+    private val lock = Any()
+    private var latest = Banner()
+    private var scheduled = false
+    private var running = false
+    private var controls = 0
+    private var window: BannerWindow? = null
+    @Volatile private var spinning = false
 
-    private val BERSERK_RED = Color.parseColor("#FF5722")
-    private val REMOTE_GREEN = Color.parseColor("#00E676")
-    private val BG_COLOR = Color.parseColor("#EB141A22")
+    private data class Banner(
+        val title: String = "ChessPilot",
+        val detail: String = "等待对局…",
+        val color: Int = Ui.T2,
+        val automatic: Boolean = false,
+        val canPlay: Boolean = false,
+        val thinking: Boolean = false,
+    )
 
-    /**
-     * Mode livery: remote backend gets a green border + 算力 badge, berserk a
-     * red border + 狂暴 badge, otherwise plain dark. Remote wins over berserk
-     * (berserk is meaningless while the PC serves). Applied by every writer
-     * (both can flip at runtime). Title/detail TEXT is never prefixed —
-     * clear()'s startsWith guards and the help-title matching depend on exact
-     * prefixes. The badge background is recolored in place (same drawable).
-     */
-    private fun applyModeStyle() {
-        val remote = try { EngineLoop.lastBackendUsed == "远程" } catch (_: Throwable) { false }
-        val b = try { BridgeSettings.berserk } catch (_: Throwable) { false }
-        val badge = modeBadge
-        if (badge != null) {
-            when {
-                remote -> {
-                    badge.text = "算力"
-                    badge.setTextColor(Color.parseColor("#04331D"))
-                    (badge.background as? GradientDrawable)?.setColor(REMOTE_GREEN)
-                    badge.visibility = View.VISIBLE
-                }
-                b -> {
-                    badge.text = "狂暴"
-                    badge.setTextColor(Color.WHITE)
-                    (badge.background as? GradientDrawable)?.setColor(BERSERK_RED)
-                    badge.visibility = View.VISIBLE
-                }
-                else -> badge.visibility = View.GONE
-            }
+    /** Main-thread lifecycle callbacks. More than one activity can be started
+     * during a rotation or when the user opens a notification in split screen. */
+    fun start(context: Context) {
+        synchronized(lock) { running = true }
+        attachIfNeeded(context.applicationContext)
+    }
+
+    fun controlStarted() {
+        controls++
+        detach()
+    }
+
+    fun controlStopped(context: Context) {
+        controls = (controls - 1).coerceAtLeast(0)
+        attachIfNeeded(context.applicationContext)
+    }
+
+    fun release() {
+        synchronized(lock) {
+            running = false
+            latest = Banner()
+            scheduled = false
+            main.removeCallbacks(render)
         }
-        val root = root ?: return
-        val bg = bgDrawable ?: return
-        val density = try { root.resources.displayMetrics.density } catch (_: Throwable) { 1f }
-        when {
-            remote -> bg.setStroke((2 * density).toInt(), REMOTE_GREEN)
-            b -> bg.setStroke((2 * density).toInt(), BERSERK_RED)
-            else -> bg.setStroke((1 * density).toInt().coerceAtLeast(1), Ui.LINE)
+        detach()
+    }
+
+    private fun attachIfNeeded(app: Context) {
+        if (!running || controls > 0 || window != null || !Settings.canDrawOverlays(app)) return
+        try {
+            val context = if (Build.VERSION.SDK_INT >= 30) {
+                val display = app.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
+                    ?: return
+                app.createDisplayContext(display).createWindowContext(LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+            } else app
+            val created = BannerWindow(context)
+            val current = synchronized(lock) { latest }
+            created.bind(current)
+            created.show()
+            window = created
+            spinning = current.thinking
+        } catch (e: RuntimeException) {
+            android.util.Log.w("ChessPilot", "Could not attach overlay", e)
         }
     }
 
-    private const val PREFS = "chessassist"
-    private const val K_OX = "overlay_x"
-    private const val K_OY = "overlay_y"
-    private const val K_OG = "overlay_gravity"
-    private const val NO_POS = -100000
-    private const val DEFAULT_GRAVITY = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-
-    /** Called when the user taps the play button (wired by AssistService). */
-    var onPlay: (() -> Unit)? = null
-
-    fun init(context: Context) {
-        if (added || initScheduled) return
-        initScheduled = true
-        val appContext = context.applicationContext
-        main.post {
-            try {
-                val density = appContext.resources.displayMetrics.density
-                fun dp(v: Int): Int = (v * density).toInt()
-
-                wm = appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-
-                titleTv = TextView(appContext).apply {
-                    text = "ChessPilot"
-                    setTextColor(Ui.T1)
-                    textSize = 16f
-                    paint.isFakeBoldText = true
-                }
-                detailTv = TextView(appContext).apply {
-                    text = "等待对局…"
-                    setTextColor(defaultDetailColor)
-                    textSize = 13f
-                }
-                val textCol = LinearLayout(appContext).apply {
-                    orientation = LinearLayout.VERTICAL
-                    addView(titleTv)
-                    addView(detailTv)
-                }
-                // Self-drawn arc spinner. History: a framework ProgressBar's
-                // indeterminate drawable never rendered in this overlay window, and
-                // an ASCII frame ticker (|/-\ every 150 ms) rendered but looked
-                // steppy with jittery widths. Canvas arcs + a vsync animator are
-                // smooth by construction and depend on neither drawables nor fonts.
-                spinner = SpinView(appContext).apply {
-                    visibility = View.GONE
-                }
-                // Pill play button: gold when tappable ("走棋"), grey pill when
-                // disabled ("自动"/no move). Text contract untouched.
-                playBgOn = GradientDrawable().apply {
-                    setColor(Ui.GOLD)
-                    cornerRadius = dp(18).toFloat()
-                }
-                playBgOff = GradientDrawable().apply {
-                    setColor(Ui.TRACK)
-                    cornerRadius = dp(18).toFloat()
-                }
-                playBtn = Button(appContext).apply {
-                    text = "走棋"
-                    textSize = 13f
-                    minHeight = 0
-                    minimumHeight = 0
-                    setPadding(dp(16), dp(6), dp(16), dp(6))
-                    isEnabled = false
-                    setOnClickListener { onPlay?.invoke() }
-                }
-                modeBadge = TextView(appContext).apply {
-                    text = "狂暴"
-                    setTextColor(Color.WHITE)
-                    textSize = 11f
-                    paint.isFakeBoldText = true
-                    background = GradientDrawable().apply {
-                        setColor(BERSERK_RED)
-                        cornerRadius = dp(6).toFloat()
-                    }
-                    setPadding(dp(7), dp(2), dp(7), dp(2))
-                    visibility = View.GONE
-                }
-                root = LinearLayout(appContext).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    background = GradientDrawable().apply {
-                        setColor(BG_COLOR)
-                        cornerRadius = dp(20).toFloat()
-                        setStroke(dp(1).coerceAtLeast(1), Ui.LINE)
-                    }.also { bgDrawable = it }
-                    setPadding(dp(12), dp(10), dp(12), dp(10))
-                    addView(modeBadge, LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { marginEnd = dp(8) })
-                    addView(spinner, LinearLayout.LayoutParams(dp(20), dp(20)).apply {
-                        marginEnd = dp(8)
-                    })
-                    addView(textCol, LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT, 1f
-                    ))
-                    addView(playBtn, LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.WRAP_CONTENT,
-                        LinearLayout.LayoutParams.WRAP_CONTENT
-                    ).apply { marginStart = dp(10) })
-                    // Touch listener attached after lp exists (see below).
-                }
-
-                lp = WindowManager.LayoutParams(
-                    WindowManager.LayoutParams.WRAP_CONTENT,
-                    WindowManager.LayoutParams.WRAP_CONTENT,
-                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
-                    android.graphics.PixelFormat.TRANSLUCENT
-                ).apply {
-                    // Offsets are only meaningful together with the gravity they were
-                    // recorded under — restore the exact triple, or the banner jumps
-                    // to a corner on next start.
-                    val prefs = appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                    gravity = when {
-                        prefs.contains(K_OG) -> prefs.getInt(K_OG, DEFAULT_GRAVITY)
-                        // Pre-gravity records were always stored under START|TOP.
-                        prefs.contains(K_OX) -> Gravity.TOP or Gravity.START
-                        else -> DEFAULT_GRAVITY
-                    }
-                    x = prefs.getInt(K_OX, 0)
-                    y = prefs.getInt(K_OY, 0)
-                }
-                root?.setOnTouchListener(DragTouchListener(wm, root, lp) { x, y ->
-                    try {
-                        appContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                            .putInt(K_OX, x)
-                            .putInt(K_OY, y)
-                            .putInt(K_OG, lp?.gravity ?: DEFAULT_GRAVITY)
-                            .apply()
-                    } catch (_: Throwable) {
-                    }
-                })
-                wm?.addView(root, lp)
-                added = true
-                applyModeStyle()
-                setPlayButton(false, playBtn?.text?.toString() ?: "走棋")
-                // 入场动画：fade + 上移回位 180ms（设计规范 §5）
-                root?.let { r ->
-                    r.alpha = 0f
-                    r.translationY = -dp(8).toFloat()
-                    r.animate().alpha(1f).translationY(0f).setDuration(180).start()
-                }
-            } catch (_: Throwable) {
-                // overlay permission missing — allow a later retry (e.g. after the
-                // user grants it and returns to MainActivity, which calls init again).
-                initScheduled = false
-                // status bar notification still shows bestmove
-            }
-        }
+    private fun detach() {
+        window?.dismiss()
+        window = null
+        spinning = false
     }
 
-    /**
-     * Drag-to-move (banner body only; button keeps its own clicks).
-     *
-     * Offset-only dragging: WindowManager x/y are offsets from the gravity
-     * position, so a drag is just base + finger delta — gravity is NEVER touched
-     * after addView. The previous version re-anchored to absolute screen coords
-     * and flipped gravity mid-drag, which forced a full relayout every drag start
-     * (the visible jump) and lagged behind the finger.
-     */
-    private class DragTouchListener(
-        private val wm: WindowManager?,
-        private val root: LinearLayout?,
-        private val lp: WindowManager.LayoutParams?,
-        private val onDrop: (Int, Int) -> Unit,
-    ) : View.OnTouchListener {
-        private var downRawX = 0f
-        private var downRawY = 0f
-        private var baseX = 0
-        private var baseY = 0
-        private var dragging = false
-        private var slop = -1
-
-        override fun onTouch(v: View, ev: MotionEvent): Boolean {
-            if (slop < 0) {
-                slop = try {
-                    ViewConfiguration.get(v.context).scaledTouchSlop
-                } catch (_: Throwable) {
-                    12
-                }
-            }
-            when (ev.actionMasked) {
-                MotionEvent.ACTION_DOWN -> {
-                    downRawX = ev.rawX
-                    downRawY = ev.rawY
-                    baseX = lp?.x ?: 0
-                    baseY = lp?.y ?: 0
-                    dragging = false
-                    return false
-                }
-                MotionEvent.ACTION_MOVE -> {
-                    if (!dragging &&
-                        (kotlin.math.abs(ev.rawX - downRawX) > slop ||
-                            kotlin.math.abs(ev.rawY - downRawY) > slop)
-                    ) {
-                        dragging = true
-                    }
-                    if (dragging) {
-                        lp?.x = baseX + (ev.rawX - downRawX).toInt()
-                        lp?.y = baseY + (ev.rawY - downRawY).toInt()
-                        try {
-                            wm?.updateViewLayout(root, lp)
-                        } catch (_: Throwable) {
-                        }
-                        return true
-                    }
-                    return false
-                }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    if (dragging) {
-                        dragging = false
-                        onDrop(lp?.x ?: 0, lp?.y ?: 0)
-                        return true
-                    }
-                    return false
-                }
-            }
-            return false
+    private val render = Runnable {
+        val current = synchronized(lock) {
+            scheduled = false
+            latest
         }
+        val visible = window ?: return@Runnable
+        visible.bind(current)
+        spinning = current.thinking
     }
 
-    private val defaultDetailColor = Ui.T2
-
-    /** Core writer: persistent two-line banner. */
-    fun showStatus(title: String, detail: String = "") {
-        main.post {
-            applyModeStyle()
-            titleTv?.text = title
-            detailTv?.text = detail
-            detailTv?.visibility = if (detail.isEmpty()) View.GONE else View.VISIBLE
-            detailTv?.setTextColor(defaultDetailColor)
-            setSpinner(false)
-            setPlayButton(false, "走棋")
-        }
+    // Ordering is supplied by the engine's position gate. Coalesce rapid
+    // transitions instead of guessing which update is newer from its title.
+    private fun publish(banner: Banner) = synchronized(lock) {
+        if (!running) return@synchronized
+        latest = banner
+        if (!scheduled) scheduled = main.post(render)
     }
 
-    /** Analysis running for the user's turn. */
-    fun showThinking(autoplay: Boolean) {
-        val title = if (autoplay) "自动走棋中…" else "等待走棋中…"
-        main.post {
-            applyModeStyle()
-            titleTv?.text = title
-            detailTv?.text = "正在计算…"
-            detailTv?.visibility = View.VISIBLE
-            // B1: "正在计算…" is not a verdict — reset the win-rate color that a
-            // previous showBestMove left on this line, or users read green as 优势.
-            detailTv?.setTextColor(defaultDetailColor)
-            setSpinner(autoplay)
-            setPlayButton(false, if (autoplay) "自动" else "走棋")
-        }
-    }
+    fun showStatus(title: String, detail: String = "") = publish(Banner(title, detail))
+
+    fun showThinking(autoplay: Boolean) = publish(Banner(
+        if (autoplay) "自动走棋中…" else "正在思考…",
+        "正在计算…", automatic = autoplay, thinking = true,
+    ))
 
     fun showBestMove(
         uci: String, fen: String, scoreCp: Int? = null,
         autoplay: Boolean = false, userColor: String? = null,
         depth: Int = 0, ponderHit: Boolean = false,
     ) {
-        val stm = fen.split(' ').getOrNull(1)
-        val line2 = ChessMath.formatWinRate(scoreCp, stm, userColor)
-        // Depth prefix = engine-health readout (single digits at long think
-        // times mean the engine is throttled/starved — check 狂暴/threads).
-        // Color discipline (B1) untouched: the whole line keeps win-rate color.
-        val detail = (if (ponderHit) "预测命中 · " else "") +
-            if (depth > 0) "深度$depth · $line2" else line2
+        val stm = fen.substringAfter(' ', "").take(1)
         val rate = ChessMath.userWinRate01(scoreCp, stm, userColor)
-        val title = if (autoplay) "自动走棋中：$uci" else "推荐：$uci"
-        main.post {
-            applyModeStyle()
-            titleTv?.text = title
-            detailTv?.text = detail
-            detailTv?.visibility = View.VISIBLE
-            detailTv?.setTextColor(ChessMath.winRateColor(rate))
-            setSpinner(autoplay)
-            if (autoplay) setPlayButton(false, "自动")
-            else setPlayButton(userColor != null && userColor.equals(stm, ignoreCase = true), "走棋")
+        val detail = buildString {
+            if (ponderHit) append("预测命中 · ")
+            if (depth > 0) append("深度$depth · ")
+            append(ChessMath.formatWinRate(scoreCp, stm, userColor))
         }
+        publish(Banner(
+            if (autoplay) "自动走棋中：$uci" else "推荐：$uci",
+            detail, ChessMath.winRateColor(rate), automatic = autoplay,
+            canPlay = !autoplay && userColor != null && userColor.equals(stm, ignoreCase = true),
+        ))
     }
 
-    /** Opponent's turn (or idle): keep the banner resident, show last conclusion. */
-    fun clear(reason: String = "等待对手走棋…", detail: String = "") {
-        main.post {
-            applyModeStyle()
-            // Don't wipe a fresher state that arrived out of order. "局面停滞" is
-            // deliberately replaceable (B2): it is written by the idle annotator,
-            // and any live skip means the game moved on. Manual pleas
-            // ("请手动升变" / "请手动走棋") need no protection: they only
-            // fire on the user's turn with a static board, which neither this
-            // clear (opponent's turn only) nor the stale annotator (silent on
-            // the user's turn) can overwrite; fresh analysis replaces them.
-            val cur = titleTv?.text.toString()
-            if (cur.startsWith("推荐") || cur.startsWith("自动走棋中") ||
-                cur.startsWith("等待走棋中") || cur.startsWith("ChessPilot") ||
-                cur.startsWith("等待对手走棋") ||
-                cur.startsWith("局面停滞")
-            ) {
-                titleTv?.text = reason
-                detailTv?.text = detail
-                detailTv?.visibility = if (detail.isEmpty()) View.GONE else View.VISIBLE
-                detailTv?.setTextColor(defaultDetailColor)
-                setSpinner(false)
-                setPlayButton(false, "走棋")
+    fun isSpinning() = spinning
+
+    private class BannerWindow(private val context: Context) {
+        private val wm = requireNotNull(context.getSystemService(WindowManager::class.java))
+        private val prefs = context.getSharedPreferences("chessassist", Context.MODE_PRIVATE)
+        private val metrics = context.resources.displayMetrics
+        private fun dp(size: Int) = (size * metrics.density).roundToInt()
+        private fun pill(color: Int, radius: Int) = GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(radius).toFloat()
+        }
+        private fun label(size: Float, color: Int, lines: Int) = TextView(context).apply {
+            textSize = size
+            setTextColor(color)
+            maxLines = lines
+            ellipsize = TextUtils.TruncateAt.END
+        }
+
+        private val layout = LayoutParams(
+            LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, LayoutParams.TYPE_APPLICATION_OVERLAY,
+            LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT,
+        ).apply {
+            val fallback = if (prefs.contains("overlay_x")) Gravity.START else Gravity.CENTER_HORIZONTAL
+            gravity = prefs.getInt("overlay_gravity", Gravity.TOP or fallback)
+            x = prefs.getInt("overlay_x", 0)
+            y = prefs.getInt("overlay_y", 0)
+        }
+        private val background = pill(Color.parseColor("#F0141A22"), 20)
+        private val badgeBg = pill(Ui.GOLD, 6)
+        private val badge = label(11f, Color.WHITE, 1).apply {
+            background = badgeBg
+            setPadding(dp(7), dp(2), dp(7), dp(2))
+            paint.isFakeBoldText = true
+        }
+        private val spinner = SpinView(context)
+        private val title = label(16f, Ui.T1, 2).apply { paint.isFakeBoldText = true }
+        private val detail = label(13f, Ui.T2, 4)
+        private val enabledBg = pill(Ui.GOLD, 20)
+        private val disabledBg = pill(Ui.TRACK, 20)
+        private val play = Button(context).apply {
+            textSize = 13f
+            minimumWidth = dp(64)
+            minWidth = dp(64)
+            minimumHeight = dp(40)
+            minHeight = dp(40)
+            setPadding(dp(14), dp(6), dp(14), dp(6))
+            setOnClickListener { EngineLoop.playPendingBestmove() }
+        }
+        private val root = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = this@BannerWindow.background
+            setPadding(dp(12), dp(9), dp(10), dp(9))
+            val wrap = LayoutParams.WRAP_CONTENT
+            addView(badge, LinearLayout.LayoutParams(wrap, wrap).apply { marginEnd = dp(8) })
+            addView(spinner, LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginEnd = dp(8) })
+            val labels = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(title)
+                addView(detail)
+            }
+            addView(labels, LinearLayout.LayoutParams(wrap, wrap, 1f))
+            addView(play, LinearLayout.LayoutParams(wrap, wrap).apply { marginStart = dp(10) })
+            setOnTouchListener(Drag())
+        }
+
+        fun show() {
+            wm.addView(root, layout)
+            if (ValueAnimator.areAnimatorsEnabled()) {
+                root.alpha = 0f
+                root.translationY = -dp(8).toFloat()
+                root.animate().alpha(1f).translationY(0f).setDuration(180).start()
+            }
+        }
+
+        fun dismiss() {
+            root.animate().cancel()
+            try { wm.removeViewImmediate(root) } catch (_: IllegalArgumentException) { }
+        }
+
+        fun bind(state: Banner) {
+            val remote = EngineLoop.lastBackendUsed == "远程" && BridgeSettings.backend != BridgeSettings.BACKEND_LOCAL
+            val boosted = remote || BridgeSettings.berserk
+            val accent = if (remote) ChessMath.C_WIN else Color.rgb(255, 87, 34)
+            if (boosted) {
+                badge.text = if (remote) "算力" else "狂暴"
+                badge.setTextColor(if (remote) Ui.BG else Color.WHITE)
+                badgeBg.setColor(accent)
+            }
+            badge.visibility = if (boosted) View.VISIBLE else View.GONE
+            background.setStroke(dp(if (boosted) 2 else 1).coerceAtLeast(1), if (boosted) accent else Ui.LINE)
+            title.text = state.title
+            detail.text = state.detail
+            detail.setTextColor(state.color)
+            detail.visibility = if (state.detail.isEmpty()) View.GONE else View.VISIBLE
+            spinner.visibility = if (state.thinking) View.VISIBLE else View.GONE
+            play.isEnabled = state.canPlay
+            play.text = if (state.automatic) "自动" else "走棋"
+            play.paint.isFakeBoldText = state.canPlay
+            play.setTextColor(if (state.canPlay) Ui.ON_GOLD else Ui.T3)
+            play.background = if (state.canPlay) enabledBg else disabledBg
+        }
+
+        /** Consume DOWN on the banner body to receive subsequent MOVE events.
+         * Child buttons keep their own gesture. Clamp before saving offsets. */
+        private inner class Drag : View.OnTouchListener {
+            private val slop = ViewConfiguration.get(context).scaledTouchSlop
+            private val origin = IntArray(2)
+            private var downX = 0f
+            private var downY = 0f
+            private var baseX = 0
+            private var baseY = 0
+            private var dragging = false
+
+            override fun onTouch(v: View, event: MotionEvent): Boolean {
+                when (event.actionMasked) {
+                    MotionEvent.ACTION_DOWN -> {
+                        downX = event.rawX
+                        downY = event.rawY
+                        baseX = layout.x
+                        baseY = layout.y
+                        v.getLocationOnScreen(origin)
+                        dragging = false
+                    }
+                    MotionEvent.ACTION_MOVE -> {
+                        val dx = (event.rawX - downX).roundToInt()
+                        val dy = (event.rawY - downY).roundToInt()
+                        if (!dragging && abs(dx) <= slop && abs(dy) <= slop) return true
+                        dragging = true
+                        layout.x = baseX + dx.coerceIn(-origin[0],
+                            (metrics.widthPixels - v.width).coerceAtLeast(0) - origin[0])
+                        layout.y = baseY + dy.coerceIn(-origin[1],
+                            (metrics.heightPixels - v.height).coerceAtLeast(0) - origin[1])
+                        if (v.isAttachedToWindow) {
+                            try { wm.updateViewLayout(v, layout) } catch (_: IllegalArgumentException) { }
+                        }
+                    }
+                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                        if (dragging) {
+                            prefs.edit().putInt("overlay_x", layout.x).putInt("overlay_y", layout.y)
+                                .putInt("overlay_gravity", layout.gravity).apply()
+                        } else if (event.actionMasked == MotionEvent.ACTION_UP) v.performClick()
+                        dragging = false
+                    }
+                }
+                return true
             }
         }
     }
 
-    private fun setPlayButton(enabled: Boolean, text: String) {
-        playBtn?.let { btn ->
-            btn.isEnabled = enabled
-            btn.text = text
-            btn.paint.isFakeBoldText = enabled
-            btn.setTextColor(if (enabled) Ui.ON_GOLD else Ui.T3)
-            btn.background = if (enabled) playBgOn else playBgOff
-        }
-    }
-
-    /** Fixed-size arc spinner: 270° round-capped arc rotating at 1 rev/s, brand gold. */
+    /** Draw only while visible. No reflective animator, timer or per-frame allocation. */
     private class SpinView(context: Context) : View(context) {
-        private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Ui.GOLD
-            style = android.graphics.Paint.Style.STROKE
-            strokeCap = android.graphics.Paint.Cap.ROUND
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeWidth = 3f * resources.displayMetrics.density
         }
-        private val rect = android.graphics.RectF()
-
-        // Animated property (ObjectAnimator reflection target must stay).
-        @Suppress("unused")
-        var sweep = 0f
-            set(v) {
-                field = v
-                invalidate()
-            }
-
+        private val rect = RectF()
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-            val density = resources.displayMetrics.density
-            paint.strokeWidth = 3f * density
             val pad = paint.strokeWidth
             rect.set(pad, pad, w - pad, h - pad)
         }
 
-        override fun onDraw(c: android.graphics.Canvas) {
-            c.drawArc(rect, sweep, 270f, false, paint)
-        }
-    }
-
-    private var spinAnim: android.animation.ObjectAnimator? = null
-
-    private fun setSpinner(spinning: Boolean) {
-        val v = spinner ?: return
-        spinAnim?.cancel()
-        spinAnim = null
-        if (spinning) {
-            v.visibility = View.VISIBLE
-            spinAnim = ObjectAnimator.ofFloat(v, "sweep", 0f, 360f).apply {
-                duration = 1000L
-                repeatCount = ObjectAnimator.INFINITE
-                interpolator = android.view.animation.LinearInterpolator()
-                start()
-            }
-        } else {
-            v.visibility = View.GONE
-        }
-    }
-
-    /** 1 when the spinner is currently shown (adb diagnostics). */
-    fun isSpinning(): Boolean = spinner?.visibility == View.VISIBLE
-
-    fun release() {
-        main.post {
-            try { spinAnim?.cancel() } catch (_: Throwable) {}
-            spinAnim = null
-            try { root?.let { wm?.removeView(it) } } catch (_: Throwable) {}
-            root = null
-            titleTv = null
-            detailTv = null
-            playBtn = null
-            spinner = null
-            modeBadge = null
-            bgDrawable = null
-            playBgOn = null
-            playBgOff = null
-            added = false
-            initScheduled = false
+        override fun onDraw(canvas: Canvas) {
+            val angle = (SystemClock.uptimeMillis() % 1000) * 0.36f
+            canvas.drawArc(rect, angle, 270f, false, paint)
+            if (isShown && ValueAnimator.areAnimatorsEnabled()) postInvalidateOnAnimation()
         }
     }
 }

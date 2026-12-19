@@ -1097,7 +1097,7 @@ object EngineLoop {
                     if (detail != lastWaitingDetail) {
                         lastWaitingDetail = detail
                         synchronized(pendingLock) {
-                            if (isPlayable(position)) OverlayManager.clear("等待对手走棋…", detail)
+                            if (isPlayable(position)) OverlayManager.showStatus("等待对手走棋…", detail)
                         }
                     }
                     if (client !== engine) continue

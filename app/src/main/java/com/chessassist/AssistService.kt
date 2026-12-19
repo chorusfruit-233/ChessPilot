@@ -1,48 +1,34 @@
 package com.chessassist
 
+import android.app.Service
 import android.content.Intent
-import androidx.lifecycle.LifecycleService
+import android.os.IBinder
 import com.chessassist.engine.EngineLoop
 
-/**
- * Foreground service that owns the engine + overlay. Survives Duolingo being the
- * foreground app because analysis happens here, in the companion's own process.
- */
-class AssistService : LifecycleService() {
-
+/** A single owner for the listener, engine, notification and overlay. */
+class AssistService : Service() {
     override fun onCreate() {
         super.onCreate()
+        startForeground(Notify.NOTIF_ID, Notify.serviceNotification(this))
         BridgeSettings.load(this)
-        Notify.ensureChannel(this)  // must exist before startForeground on O+
-        val notification = androidx.core.app.NotificationCompat.Builder(
-            this, Notify.CHANNEL_ID
-        )
-            .setSmallIcon(android.R.drawable.ic_menu_compass)
-            .setContentTitle("ChessPilot")
-            .setContentText("服务已启动，等待多邻国棋盘更新")
-            .setOngoing(true)
-            .build()
-        startForeground(Notify.NOTIF_ID, notification)
-        OverlayManager.onPlay = { EngineLoop.playPendingBestmove() }
-        OverlayManager.init(this)
+        OverlayManager.start(this)
         EngineLoop.start(applicationContext)
         BridgeServer.start()
     }
 
+    override fun onBind(intent: Intent?): IBinder? = null
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP -> {
-                EngineLoop.stop()
-                stopSelf()
-            }
+        if (intent?.action == ACTION_STOP) {
+            stopSelfResult(startId)
+            return START_NOT_STICKY
         }
-        return super.onStartCommand(intent, flags, startId)
+        return START_STICKY
     }
 
     override fun onDestroy() {
         BridgeServer.stop()
         EngineLoop.stop()
-        OverlayManager.onPlay = null
         OverlayManager.release()
         super.onDestroy()
     }

@@ -46,7 +46,7 @@ import com.chessassist.ui.Ui
  * 纯 framework 控件，无新增依赖。状态每秒刷新，无需 adb 即可看清运行状态。
  *
  * 业务行为与旧版一致：四项滑杆映射、开关持久化、后端切换重启引擎、
- * 通知权限请求、onResume 全量同步、OverlayManager.init 仅在服务运行时触发。
+ * 通知权限请求、onResume 全量同步、控制页可见时隐藏悬浮窗。
  */
 class MainActivity : Activity() {
 
@@ -147,7 +147,6 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        Notify.ensureChannel(this)
         BridgeSettings.load(this)
 
         window.statusBarColor = Ui.BG
@@ -777,7 +776,7 @@ class MainActivity : Activity() {
             }
             startForegroundService(Intent(this, AssistService::class.java))
         } else {
-            startService(Intent(this, AssistService::class.java).setAction(AssistService.ACTION_STOP))
+            stopService(Intent(this, AssistService::class.java))
         }
     }
 
@@ -886,15 +885,18 @@ class MainActivity : Activity() {
         syncAdvPreview()
     }
 
+    override fun onStart() {
+        super.onStart()
+        OverlayManager.controlStarted()
+    }
+
+    override fun onStop() {
+        OverlayManager.controlStopped(applicationContext)
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
-        // Retry banner setup ONLY while the engine service runs: the banner is
-        // owned by the service lifecycle (AssistService creates/releases it).
-        // Unconditional init used to float a stale "ChessPilot" banner over
-        // everything after merely opening (and leaving) this screen.
-        if (EngineLoop.engineState != EngineLoop.STATE_STOPPED) {
-            OverlayManager.init(this)
-        }
         restoringSettings = true
         BridgeSettings.load(this)
         overlayBtn.text = if (Settings.canDrawOverlays(this)) "悬浮窗已授权" else "授权悬浮窗"

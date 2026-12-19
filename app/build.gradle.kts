@@ -62,8 +62,6 @@ dependencies {
     implementation("com.github.bhlangonijr:chesslib:1.3.6")
     implementation("org.apache.commons:commons-lang3:3.18.0")
     implementation("io.github.libxposed:service:102.0.0")
-    implementation("androidx.core:core-ktx:1.13.1")
-    implementation("androidx.lifecycle:lifecycle-service:2.8.4")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20240303")
     testImplementation("io.github.libxposed:api:102.0.0")
