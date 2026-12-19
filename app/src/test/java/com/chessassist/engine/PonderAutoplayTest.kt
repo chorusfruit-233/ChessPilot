@@ -714,11 +714,10 @@ class PonderAutoplayTest {
     @Test fun correctedFenDuringFinalizationKeepsThePreparedReplyForTheNextTick() {
         val release = CountDownLatch(1)
         val session = PonderSession(source, "e7e5", history)
-        val waiting = Thread {
+        val waiting = session.start(get(EngineLoop, "changes")) {
             check(release.await(3, TimeUnit.SECONDS))
-            session.complete(BestMove("g1f3", "b8c6", 25, 18, positionFen = target))
-        }.apply { start() }
-        session.thread = waiting
+            BestMove("g1f3", "b8c6", 25, 18, positionFen = target)
+        }
         set(EngineLoop, "ponderSession", session)
         val corrected = target.replace(" - 0 2", " e6 0 2")
         try {
@@ -813,13 +812,11 @@ class PonderAutoplayTest {
         val release = CountDownLatch(1)
         val session = PonderSession(source, "e7e5", history, limits)
         session.update(BestMove("b1c3", null, 25, 8, positionFen = target))
-        val reader = Thread {
+        val reader = session.start(get(EngineLoop, "changes")) {
             check(release.await(5, TimeUnit.SECONDS))
-            session.complete(BestMove("g1f3", null, 25, 20, positionFen = target))
+            BestMove("g1f3", null, 25, 20, positionFen = target)
         }
         set(EngineLoop, "ponderSession", session)
-        session.thread = reader
-        reader.start()
         try {
             EngineLoop.onPosition(target, "w", "w", history + "e7e5")
             startWorker()

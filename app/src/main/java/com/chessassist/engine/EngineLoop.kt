@@ -272,26 +272,19 @@ object EngineLoop {
         if (target == null) return
         val session = PonderSession(fen, prediction, position.moves, limits, engine = engine, expectedFen = target)
         val line = board.line
-        val thread = Thread({
-            try {
-                val result = engine.ponder(
-                    fen, prediction, limits.movetimeMs, limits.depth, session.stopFlag, line, session::update,
-                )
-                if (result != null) session.complete(result)
-            } catch (e: Exception) {
-                Log.w(TAG, "Ponder failed", e)
-            } finally {
-                session.thread = null
-                changes.signal()
-            }
-        }, "ponder").apply { isDaemon = true }
         synchronized(pendingLock) {
             if (!running.get() || gen != workerGen || !isPlayable(position) || client !== engine ||
                 !BridgeSettings.ponderEnabled || BridgeSettings.ponderLimits != limits) return
             ponderSession = session
-            session.thread = thread
             lastPonderHit = null
-            thread.start()
+            session.start(changes) { update ->
+                try {
+                    engine.ponder(fen, prediction, limits.movetimeMs, limits.depth, session.stopFlag, line, update)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Ponder failed", e)
+                    null
+                }
+            }
         }
     }
 

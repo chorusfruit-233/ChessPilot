@@ -22,6 +22,34 @@ internal class PonderSession(
         private set
     private var completed: BestMove? = null
 
+    /** Only the reader owns the stream. Wake the board worker on a new
+     * principal variation (rate-limited) and always on reader completion,
+     * including EOF, cancellation and errors. */
+    fun start(changes: WorkerSignal, search: ((BestMove) -> Unit) -> BestMove?): Thread {
+        check(thread == null)
+        val task = Thread({
+            var previous: Long? = null
+            try {
+                val best = search { iteration ->
+                    update(iteration)
+                    val now = System.nanoTime()
+                    val last = previous
+                    if (!stopFlag.get() && (last == null || now - last >= PROGRESS_NS)) {
+                        previous = now
+                        changes.signal()
+                    }
+                }
+                if (best != null) complete(best)
+            } finally {
+                thread = null
+                changes.signal()
+            }
+        }, "ponder").apply { isDaemon = true }
+        thread = task
+        task.start()
+        return task
+    }
+
     @Synchronized fun update(best: BestMove) {
         if (!stopFlag.get()) result = best
     }
@@ -51,14 +79,14 @@ internal class PonderSession(
             limits.depth == 0 && elapsed < limits.movetimeMs
     }
 
-    /** Only poll progress while a search is running. A completed result waits
-     * precisely for its time gate, then remains available without any timer. */
+    /** Progress is signalled by the reader. A single deadline covers a hung
+     * reader or an early final result that still has time left on its gate. */
     @Synchronized fun nextUpdateMs(now: Long = System.nanoTime()): Long? {
         if (stopFlag.get()) return null
         val elapsed = elapsedMs(now)
         if (thread?.isAlive == true) {
             val deadline = if (limits.depth > 0) SEARCH_TIMEOUT_MS else limits.movetimeMs + RESULT_GRACE_MS
-            return (deadline - elapsed).coerceIn(1L, 150L)
+            return (deadline - elapsed).coerceAtLeast(1L)
         }
         return (limits.movetimeMs - elapsed).takeIf {
             it > 0 && limits.depth == 0 && completed != null && completed?.uci != "(none)"
@@ -110,6 +138,7 @@ internal class PonderSession(
 
     companion object {
         const val SEARCH_TIMEOUT_MS = 180_000L
+        private const val PROGRESS_NS = 150_000_000L
         private const val RESULT_GRACE_MS = 10_000L
 
         /** FEN writers disagree on whether to include a double-push target.
