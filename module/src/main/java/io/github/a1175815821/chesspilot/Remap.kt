@@ -13,12 +13,14 @@ import java.security.MessageDigest
 import java.util.zip.ZipFile
 
 /** The class and method descriptors for the selected target APK. */
-class Remap private constructor(map: JSONObject) {
+class Remap private constructor(map: JSONObject, val origin: String) {
     private val classes = map.getJSONObject("classes")
     private val methods = map.getJSONObject("methods")
     private val fields = map.getJSONObject("fields")
     private val promotion = map.optJSONObject("promotion")
     private val classCache = HashMap<String, Class<*>?>()
+    private val methodCache = HashMap<String, Method>()
+    private val fieldCache = HashMap<String, Field>()
 
     fun resolveClass(loader: ClassLoader, key: String): Class<*>? = synchronized(classCache) {
         classCache.getOrPut(key) {
@@ -29,9 +31,13 @@ class Remap private constructor(map: JSONObject) {
 
     fun methodName(key: String): String = descriptor(key).name
 
-    fun method(loader: ClassLoader, key: String): Method = descriptor(key).resolve(loader)
+    fun method(loader: ClassLoader, key: String): Method = synchronized(methodCache) {
+        methodCache.getOrPut(key) { descriptor(key).resolve(loader) }
+    }
 
-    fun field(loader: ClassLoader, key: String): Field = DexField(fields.getString(key)).resolve(loader)
+    fun field(loader: ClassLoader, key: String): Field = synchronized(fieldCache) {
+        fieldCache.getOrPut(key) { DexField(fields.getString(key)).resolve(loader) }
+    }
 
     internal fun miniSessionClock(loader: ClassLoader): Field {
         if (fields.has("miniSessionClock")) return field(loader, "miniSessionClock")
@@ -72,8 +78,8 @@ class Remap private constructor(map: JSONObject) {
         )
     }
 
-    internal fun verify(loader: ClassLoader) {
-        for (key in classes.keys()) resolveClass(loader, key)
+    private fun verify(loader: ClassLoader) {
+        for (key in classes.keys()) requireNotNull(resolveClass(loader, key))
         for (key in methods.keys()) method(loader, key)
         for (key in fields.keys()) field(loader, key)
     }
@@ -81,9 +87,17 @@ class Remap private constructor(map: JSONObject) {
     private fun descriptor(key: String) = DexMethod(methods.getString(key))
 
     companion object {
-        fun forApk(apkPath: String, moduleLibraryDir: String?): Remap {
-            val known = JSONObject(RemapTable.JSON).optJSONObject(dexFingerprint(apkPath))
-            if (known != null) return Remap(known)
+        /** One instance per loader. Known profiles never load DexKit or use disk cache. */
+        fun forApk(apkPath: String, moduleLibraryDir: String?, loader: ClassLoader, cacheDir: File?): Remap {
+            val fingerprint = dexFingerprint(apkPath)
+            fun verified(json: String, origin: String) = Remap(JSONObject(json), origin).also { it.verify(loader) }
+            RemapTable.profile(fingerprint)?.let { return verified(it, "内置") }
+            return RemapCache.load(cacheDir, fingerprint, { discover(apkPath, moduleLibraryDir) }) { json, cached ->
+                verified(json, if (cached) "DexKit 缓存" else "DexKit 扫描")
+            }
+        }
+
+        private fun discover(apkPath: String, moduleLibraryDir: String?): String {
             try {
                 System.loadLibrary("dexkit")
             } catch (e: UnsatisfiedLinkError) {
@@ -92,7 +106,7 @@ class Remap private constructor(map: JSONObject) {
             }
             return DexKitBridge.create(apkPath).use { dex ->
                 dex.setThreadNum(2)
-                Remap(DexRemapper(dex).discover())
+                DexRemapper(dex).discover().toString()
             }
         }
 

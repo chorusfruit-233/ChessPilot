@@ -1,3 +1,5 @@
+import dalvik.system.PathClassLoader;
+import java.io.File;
 import java.lang.reflect.Field;
 import org.json.JSONObject;
 
@@ -8,11 +10,13 @@ public final class RemapProbe {
     public static void main(String[] args) throws Exception {
         Class<?> type = Class.forName(PACKAGE + "Remap");
         Object companion = type.getField("Companion").get(null);
+        ClassLoader loader = new PathClassLoader(args[0], RemapProbe.class.getClassLoader().getParent());
         long start = System.nanoTime();
-        // No library directory is supplied for the known fingerprint. That
-        // path must succeed without initializing DexKit.
-        Object table = companion.getClass().getMethod("forApk", String.class, String.class)
-                .invoke(companion, args[0], args.length == 2 ? args[1] : null);
+        // Both known and cached profiles must resolve in the current target
+        // class loader without a native library directory, even in a new VM.
+        Object table = companion.getClass().getMethod("forApk", String.class, String.class, ClassLoader.class, File.class)
+                .invoke(companion, args[0], args.length == 3 ? args[2] : null, loader, new File(args[1]));
+        System.out.println("Origin " + type.getMethod("getOrigin").invoke(table));
         JSONObject profile = new JSONObject();
         for (String key : new String[]{"classes", "methods", "fields", "promotion"}) {
             Field field = type.getDeclaredField(key);

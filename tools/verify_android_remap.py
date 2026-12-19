@@ -45,7 +45,10 @@ def target_dexes(source, folder):
     return expected
 
 
-def verify(output, expected, scan):
+def verify(output, expected, origin):
+    scan = origin != "内置"
+    if "Origin " + origin not in output.splitlines():
+        raise RuntimeError("Expected " + origin + " in probe output:\n" + output[-3000:])
     row = next((line for line in output.splitlines() if line.startswith("Profile ")), None)
     if row is None:
         raise RuntimeError(output[-3000:])
@@ -64,8 +67,8 @@ def verify(output, expected, scan):
         if found != reference:
             keys = sorted(k for k in set(found) | set(reference) if found.get(k) != reference.get(k))
             raise ValueError(f"{group} profile mismatch in {keys}")
-    label = "DexKit scan" if scan else "Built-in profile"
-    print(label, "verified", ", ".join(f"{len(actual.get(k, {}))} {k}" for k in GROUPS), flush=True)
+    duration = next(line for line in output.splitlines() if line.startswith("Elapsed ms "))
+    print(origin, duration, "verified", ", ".join(f"{len(actual.get(k, {}))} {k}" for k in GROUPS), flush=True)
 
 
 def run(args, folder):
@@ -92,12 +95,15 @@ def run(args, folder):
     try:
         subprocess.run(adb + ["push", "-Z", *(folder / name for name in files), remote + "/"], check=True)
         subprocess.run(adb + ["shell", f"cd {remote} && chmod 0444 " + shlex.join(files)], check=True)
-        for scan in (False, True):
-            inputs = [f"{remote}/unknown.apk", remote] if scan else [f"{remote}/known.apk"]
+        for origin in ("内置", "DexKit 扫描", "DexKit 缓存"):
+            kind = "known" if origin == "内置" else "unknown"
+            inputs = [f"{remote}/{kind}.apk", remote]
+            if origin == "DexKit 扫描":
+                inputs.append(remote)
             command = [f"CLASSPATH={remote}/classes.dex:{remote}/pilot.dex",
                        "app_process", "/system/bin", "RemapProbe"] + inputs
             result = subprocess.check_output(adb + ["shell", shlex.join(command)], text=True, timeout=600)
-            verify(result, expected, scan)
+            verify(result, expected, origin)
     finally:
         subprocess.run(adb + ["shell", "rm", "-rf", remote], check=True)
 
