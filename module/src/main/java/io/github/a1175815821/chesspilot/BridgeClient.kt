@@ -147,11 +147,13 @@ object BridgeClient {
      * "promotion" (ask the user to promote to the piece in the UCI suffix),
      * "stuck" (taps didn't land — ask user to play the move).
      */
-    fun sendHelp(code: String, uci: String) {
+    fun sendHelp(code: String, uci: String, gameId: String?, fen: String) {
         enqueue(JSONObject().apply {
             put("t", "help")
             put("code", code)
             put("move", uci)
+            put("game", gameId)
+            put("fen", fen)
         })
         MainHook.log("asked companion for manual help: $code $uci")
     }

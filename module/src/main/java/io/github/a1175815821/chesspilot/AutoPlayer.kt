@@ -29,8 +29,7 @@ class AutoPlayer internal constructor(
     private val liveState = remap.method(loader, "liveState")
 
     private data class PromotionAttempt(
-        val key: String, val gameId: String?, val fen: String, val uci: String,
-        val flipped: Boolean, val controller: Any, val view: View,
+        val request: TapRequest, val controller: Any, val view: View,
     ) {
         val previewAccepted = AtomicBoolean()
     }
@@ -48,7 +47,7 @@ class AutoPlayer internal constructor(
                 val pending = pendingPromotion.get() ?: return@after
                 val move = chain.getArg(0) ?: return@after
                 if (chain.thisObject === pending.controller && chain.getArg(1) == true &&
-                    picker.matchesPreview(move, pending.uci) && pending.previewAccepted.compareAndSet(false, true)
+                    picker.matchesPreview(move, pending.request.uci) && pending.previewAccepted.compareAndSet(false, true)
                 ) {
                     // Run after the native tap handler has finished showing the picker.
                     mainHandler.post { HookRuntime.runIfActive { selectPromotion(picker, pending) } }
@@ -66,11 +65,8 @@ class AutoPlayer internal constructor(
     }
 
     @Synchronized fun cancelPending() {
-        activeKey = null
-        inFlightKey = null
-        attemptKey = null
+        gate.cancel()
         pendingPromotion.set(null)
-        attempts.set(0)
         mainHandler.cancelPending()
     }
     private val rand = java.util.Random()
@@ -80,6 +76,7 @@ class AutoPlayer internal constructor(
         /** Max tap attempts per (fen, move). Bounded: a systematically-wrong geometry
          * must degrade to asking the user, never to an endless tap storm. */
         const val MAX_ATTEMPTS = 3
+        private const val LAYOUT_RETRIES = 4
         private const val PROMOTION_RENDER_CHECKS = 12
         private const val PROMOTION_RENDER_INTERVAL_MS = 100L
         private val UCI_RE = Regex("[a-h][1-8][a-h][1-8][qrbn]?")
@@ -88,172 +85,112 @@ class AutoPlayer internal constructor(
         fun isLegalUci(u: String): Boolean = UCI_RE.matches(u)
     }
 
-    // Cross-thread budget: performMove (bridge reader thread) checks/resets, while
-    // tapMove and the applied-check (main thread) increment/read. The old plain Int
-    // had no visibility guarantees — the budget could silently overspend or underspend.
-    @Volatile private var attemptKey: String? = null
-    private val attempts = java.util.concurrent.atomic.AtomicInteger(0)
+    private val gate = TapGate()
 
-    /**
-     * Generation of the currently-live tap chain. A new (fen,move) command supersedes
-     * everything still queued from the old one: every delayed step re-checks this
-     * (plus the board fen) and aborts instead of tapping stale squares into a board
-     * that has already moved on — that cross-firing is what wedged games.
-     */
-    @Volatile private var activeKey: String? = null
-
-    /**
-     * Chain currently executing taps. A second play tap for the SAME pair while the
-     * first is still in flight (double-tap on the banner button) is ignored instead
-     * of interleaving a second gesture stream into the board — interleaved taps
-     * select garbage and the move silently fails ("tap twice, first does nothing").
-     */
-    @Volatile private var inFlightKey: String? = null
-
-    /**
-     * @param cmdFen the FEN this move was computed for; if the board has moved on
-     * (latest published fen differs), the tap is skipped — never play a stale move.
-     * @param gapMs base gap select-tap → destination-tap; each move gets ±20% jitter.
-     */
     @Synchronized
     fun performMove(uci: String, cmdFen: String, gameId: String?, gapMs: Long? = null) {
-        val orientation = bridge.tapOrientation(gameId, cmdFen)
-        if (!HookRuntime.active || orientation == null) {
-            MainHook.log("autoplay skipped: position is no longer playable ($uci)")
-            return
-        }
-        if (!isLegalUci(uci)) {
-            MainHook.log("autoplay refused: not a UCI move: $uci")
-            return
-        }
-        val promotes = uci.length == 5
-        if (promotes && promotion == null) {
-            BridgeClient.sendHelp("promotion", uci)
-            return
-        }
-        val flipped = orientation == "b"
-        val gap = (gapMs ?: DEFAULT_GAP_MS).coerceIn(150L, 1500L)
-        // Per-position attempt budget (resets on a new fen/move pair).
-        val key = "$gameId|$cmdFen|$uci"
-        // Never repeat pawn taps into a picker waiting for a choice.
-        val budgetKey = if (promotes) "$gameId|$cmdFen|promotion" else key
-        if (attemptKey != budgetKey) {
-            attemptKey = budgetKey
-            attempts.set(0)
-        }
-        val maxAttempts = if (promotes) 1 else MAX_ATTEMPTS
-        if (attempts.get() >= maxAttempts) {
-            MainHook.log("autoplay: attempt budget spent for $uci, staying quiet")
-            return
-        }
-        // Claim the flight synchronously: a second tap for the same pair arriving
-        // while the first is still resolving the view must not start a parallel
-        // gesture stream (check-and-set here; benign worst case is one overlap).
-        if (inFlightKey == key) {
-            MainHook.log("autoplay: chain already in flight for $uci, ignoring duplicate tap")
-            return
-        }
+        val orientation = bridge.tapOrientation(gameId, cmdFen) ?: return
+        if (!HookRuntime.active || !isLegalUci(uci)) return
+        val request = TapRequest(
+            uci, cmdFen, gameId, orientation == "b", (gapMs ?: DEFAULT_GAP_MS).coerceIn(150L, 1500L),
+        )
+        if (!gate.begin(request)) return
+        mainHandler.cancelPending()
         pendingPromotion.set(null)
-        inFlightKey = key
-        activeKey = key
+        if (request.promotes && promotion == null) {
+            manual(request, "promotion")
+            return
+        }
+        if (!mainHandler.post { startWhenReady(request) }) finish(request)
+    }
 
-        mainHandler.post {
-            if (isSuperseded(key, gameId, cmdFen, uci, flipped)) return@post
-            // Resolve the view on the main thread (layout bounds valid here), with a
-            // lazy rescan if the constructor hook missed it.
-            val view = RiveViewFinder.bestRiveView() ?: RiveViewFinder.ensure() ?: run {
-                MainHook.log(
-                    "autoplay: no board view yet " +
-                        "(controller=${BridgeAccess.boardController?.javaClass?.name})"
-                )
-                finishFlight(key)
-                return@post
+    private fun View.ready() = isAttachedToWindow && isShown && hasWindowFocus() && width > 0 && height > 0
+
+    /** A position can arrive before the board's first layout. Retry lookup
+     * briefly, without consuming a gesture attempt or tapping a hidden view. */
+    private fun startWhenReady(request: TapRequest, check: Int = 0) {
+        if (!current(request)) return
+        try {
+            val view = if (check == 0 || check == LAYOUT_RETRIES) RiveViewFinder.ensure()
+                else RiveViewFinder.bestRiveView()
+            if (view == null || !view.ready()) {
+                if (check < LAYOUT_RETRIES) {
+                    mainHandler.postDelayed({ startWhenReady(request, check + 1) }, (check + 1) * 50L)
+                } else manual(request)
+                return
             }
-            if (!view.isShown || !view.isAttachedToWindow || view.width <= 0 || view.height <= 0) {
-                MainHook.log("autoplay: board view not laid out yet (${view.width}x${view.height})")
-                finishFlight(key)
-                return@post
+            if (request.promotes && !canPreparePromotion(request.uci, request.fen)) {
+                manual(request, "promotion")
+                return
             }
-            try {
-                if (promotes && !canPreparePromotion(uci, cmdFen)) {
-                    finishFlight(key)
-                    if (!isSuperseded(key, gameId, cmdFen, uci, flipped)) BridgeClient.sendHelp("promotion", uci)
-                    return@post
-                }
-                tapMove(view, uci, flipped, gap, gameId, cmdFen, key)
-            } catch (t: Throwable) {
-                finishFlight(key)
-                MainHook.log("autoplay down failed: $t")
-            }
+            tapMove(view, request, request.gapMs)
+        } catch (t: Throwable) {
+            MainHook.log("autoplay start failed: $t")
+            manual(request)
         }
     }
 
-    private fun tapMove(
-        view: View, uci: String, flipped: Boolean, gap: Long,
-        gameId: String?, cmdFen: String, key: String,
-    ) {
-        if (isSuperseded(key, gameId, cmdFen, uci, flipped)) return
-        if (!view.isShown || !view.isAttachedToWindow || !onLivePosition(gameId, cmdFen, flipped)) {
-            finishFlight(key)
+    private fun tapMove(view: View, request: TapRequest, gap: Long) {
+        if (!current(request)) return
+        if (!view.ready() || !onLivePosition(request) || !gate.takeAttempt(request)) {
+            manual(request)
             return
         }
-        val from = uci.substring(0, 2)
-        val to = uci.substring(2, 4)
-
-        attempts.incrementAndGet()
-        // Human-like gap with ±20% jitter; Duolingo highlights the selected square here.
         val jittered = (gap * (0.8 + rand.nextDouble() * 0.4)).toLong()
-        tapSquare(view, from, flipped)
+        tapSquare(view, request.uci.take(2), request.flipped)
         mainHandler.postDelayed({
             try {
-                if (isSuperseded(key, gameId, cmdFen, uci, flipped)) return@postDelayed
-                if (!view.isShown || !view.isAttachedToWindow || !onLivePosition(gameId, cmdFen, flipped)) {
-                    finishFlight(key)
+                if (!current(request)) return@postDelayed
+                if (!view.ready() || !onLivePosition(request)) {
+                    manual(request)
                     return@postDelayed
                 }
-                if (uci.length == 5) {
-                    val controller = BridgeAccess.boardController ?: run {
-                        finishFlight(key)
-                        return@postDelayed
-                    }
-                    pendingPromotion.set(PromotionAttempt(key, gameId, cmdFen, uci, flipped, controller, view))
+                if (request.promotes) {
+                    val controller = BridgeAccess.boardController ?: return@postDelayed manual(request)
+                    if (!preparePicker(PromotionAttempt(request, controller, view))) return@postDelayed
                 }
-                tapSquare(view, to, flipped)
-                if (!isSuperseded(key, gameId, cmdFen, uci, flipped)) {
-                    scheduleAppliedCheck(view, uci, flipped, gap, gameId, cmdFen, key)
-                }
+                if (!current(request)) return@postDelayed
+                tapSquare(view, request.uci.substring(2, 4), request.flipped)
+                if (current(request)) scheduleAppliedCheck(view, request, gap)
             } catch (t: Throwable) {
-                // Release the flight: without this a throwing tapSquare()
-                // wedges `key` in flight and every later play for the same
-                // pair is silently swallowed ("chain already in flight").
-                finishFlight(key)
-                MainHook.log("autoplay release failed: $t")
+                MainHook.log("autoplay destination failed: $t")
+                manual(request)
             }
         }, jittered)
-        MainHook.log("autoplay performed: $uci (attempt ${attempts.get()}/$MAX_ATTEMPTS, gap ${jittered}ms)")
     }
 
-    /** A constructor snapshot can precede the host's actual position update. */
-    private fun onLivePosition(gameId: String?, fen: String, flipped: Boolean): Boolean {
-        val owner = BridgeAccess.boardController ?: return false
-        val state = liveState.invoke(owner) ?: return false
-        val orientation = if (flipped) "b" else "w"
-        return bridge.onRenderedState(owner, state) && bridge.extractFen(state) == fen &&
-            bridge.tapOrientation(gameId, fen) == orientation
-    }
-
-    /** True when this chain is no longer current: superseded, or board moved on. */
-    private fun isSuperseded(key: String, gameId: String?, fen: String, uci: String, flipped: Boolean): Boolean {
-        val orientation = if (flipped) "b" else "w"
-        if (activeKey == key && HookRuntime.active && bridge.tapOrientation(gameId, fen) == orientation) return false
-        MainHook.log("autoplay: dropping obsolete tap for $uci")
-        finishFlight(key)
+    @Synchronized private fun preparePicker(pending: PromotionAttempt): Boolean {
+        if (!gate.current(pending.request)) return false
+        pendingPromotion.set(pending)
         return true
     }
 
-    @Synchronized private fun finishFlight(key: String) {
-        if (inFlightKey == key) inFlightKey = null
-        pendingPromotion.get()?.takeIf { it.key == key }?.let { pendingPromotion.compareAndSet(it, null) }
+    /** A constructor snapshot can precede the host's actual position update. */
+    private fun onLivePosition(request: TapRequest): Boolean {
+        val owner = BridgeAccess.boardController ?: return false
+        val state = liveState.invoke(owner) ?: return false
+        return bridge.onRenderedState(owner, state) && bridge.extractFen(state) == request.fen && current(request)
+    }
+
+    private fun current(request: TapRequest): Boolean {
+        val orientation = if (request.flipped) "b" else "w"
+        if (gate.current(request) && HookRuntime.active &&
+            bridge.tapOrientation(request.gameId, request.fen) == orientation
+        ) return true
+        finish(request)
+        return false
+    }
+
+    @Synchronized private fun finish(request: TapRequest): Boolean {
+        if (!gate.finish(request)) return false
+        pendingPromotion.set(null)
+        return true
+    }
+
+    private fun manual(request: TapRequest, code: String = "stuck") {
+        if (current(request) && finish(request)) {
+            BridgeClient.sendHelp(code, request.uci, request.gameId, request.fen)
+        }
     }
 
     private fun canPreparePromotion(uci: String, fen: String): Boolean {
@@ -269,16 +206,15 @@ class AutoPlayer internal constructor(
         if (pendingPromotion.get() !== pending) return
         var waiting = false
         try {
-            bridge.onPlayableBoard(pending.gameId, pending.fen) {
+            bridge.onPlayableBoard(pending.request.gameId, pending.request.fen) {
                 if (BridgeAccess.boardController !== pending.controller ||
-                    !pending.view.isShown || !pending.view.isAttachedToWindow ||
-                    isSuperseded(pending.key, pending.gameId, pending.fen, pending.uci, pending.flipped)
+                    !pending.view.ready() || !current(pending.request)
                 ) return@onPlayableBoard
                 val state = picker.readState(pending.controller) ?: return@onPlayableBoard
-                if (bridge.extractFen(state) != pending.fen) return@onPlayableBoard
-                val pawn = picker.selectedPawnId(state, pending.uci) ?: return@onPlayableBoard
-                val column = picker.displayColumn(pending.uci, pending.flipped)
-                when (val menu = picker.menu.choice(pending.view, pawn, pending.uci[4], column)) {
+                if (bridge.extractFen(state) != pending.request.fen) return@onPlayableBoard
+                val pawn = picker.selectedPawnId(state, pending.request.uci) ?: return@onPlayableBoard
+                val column = picker.displayColumn(pending.request.uci, pending.request.flipped)
+                when (val menu = picker.menu.choice(pending.view, pawn, pending.request.uci[4], column)) {
                     is RivePromotionMenu.Choice.Legacy -> {
                         // Its own promotion callback clears pendingPromotion.
                         if (pendingPromotion.get() === pending) {
@@ -288,12 +224,12 @@ class AutoPlayer internal constructor(
                     }
                     is RivePromotionMenu.Choice.DataBound -> {
                         if (pendingPromotion.compareAndSet(pending, null)) {
-                            picker.select(pending.controller, pending.uci, pending.flipped) { piece ->
+                            picker.select(pending.controller, pending.request.uci, pending.request.flipped) { piece ->
                                 if (BridgeAccess.boardController === pending.controller &&
-                                    bridge.gameId == pending.gameId && pending.view.isAttachedToWindow
+                                    bridge.gameId == pending.request.gameId && pending.view.isAttachedToWindow
                                 ) menu.finish(piece)
                             }
-                            MainHook.log("autoplay: completed native promotion ${pending.uci}")
+                            MainHook.log("autoplay: completed native promotion ${pending.request.uci}")
                         }
                     }
                     null -> waiting = true
@@ -312,47 +248,17 @@ class AutoPlayer internal constructor(
         }
     }
 
-    /** Verify the move and retry only ordinary board taps on an unchanged position. */
-    private fun scheduleAppliedCheck(
-        view: View, uci: String, flipped: Boolean, gap: Long,
-        gameId: String?, cmdFen: String, key: String,
-    ) {
+    /** A changed board retires the command. Only retry ordinary moves on a
+     * verified, unchanged board. A promotion gets at most one pair of taps. */
+    private fun scheduleAppliedCheck(view: View, request: TapRequest, gap: Long) {
         mainHandler.postDelayed({
+            if (!current(request)) return@postDelayed
             try {
-                val promotes = uci.length == 5
-                if (promotes && bridge.gameId == gameId && bridge.lastFen != cmdFen &&
-                    uci in bridge.lastMoves.takeLast(3)
-                ) {
-                    MainHook.log("autoplay applied: $uci")
-                    finishFlight(key)
-                    return@postDelayed
-                }
-                if (isSuperseded(key, gameId, cmdFen, uci, flipped)) return@postDelayed
-                if (promotes) {
-                    finishFlight(key)
-                    BridgeClient.sendHelp("promotion", uci)
-                    return@postDelayed
-                }
-                val uci4 = uci.take(4)
-                val applied = bridge.lastMoves.takeLast(3).any { it.take(4) == uci4 }
-                if (applied) {
-                    MainHook.log("autoplay applied: $uci")
-                    finishFlight(key)
-                    return@postDelayed
-                }
-                if (attempts.get() < MAX_ATTEMPTS) {
-                    MainHook.log("autoplay: move not detected, retrying (${attempts.get()}/$MAX_ATTEMPTS): $uci")
-                    tapMove(view, uci, flipped, (gap * 1.2).toLong(), gameId, cmdFen, key)
-                    return@postDelayed
-                }
-                MainHook.log("autoplay: giving up after $attempts attempts: $uci")
-                finishFlight(key)
-                BridgeClient.sendHelp("stuck", uci)
+                if (request.promotes) manual(request, "promotion")
+                else tapMove(view, request, (gap * 1.2).toLong())
             } catch (t: Throwable) {
-                // Same leak as the release path: never leave the flight
-                // claimed behind an exception with no user feedback.
-                finishFlight(key)
                 MainHook.log("autoplay verify failed: $t")
+                manual(request)
             }
         }, gap + 1500)
     }
@@ -370,7 +276,7 @@ class AutoPlayer internal constructor(
         val cell = minOf(view.width, view.height).toFloat() / 8f
         val x = bx + (rand.nextFloat() - 0.5f) * 0.16f * cell
         val y = by + (rand.nextFloat() - 0.5f) * 0.16f * cell
-        tapViewAt(view, x, y, "${'a' + file}${rank + 1} flipped=$flipped")
+        tapViewAt(view, x, y)
     }
 
     /**
@@ -378,33 +284,32 @@ class AutoPlayer internal constructor(
      * Must be local, not screen-absolute (see [squareToScreen]): the framework
      * only translates coordinates when descending a hierarchy.
      */
-    private fun tapViewAt(target: View, x: Float, y: Float, label: String) {
-        val loc = IntArray(2)
-        target.getLocationOnScreen(loc)
-        // Deliberate press (~150-230 ms): instant down/up taps sometimes don't register
-        // and the piece snaps back.
+    private fun tapViewAt(target: View, x: Float, y: Float) {
         val press = 150L + rand.nextInt(80)
         val downTime = android.os.SystemClock.uptimeMillis()
-        fun ev(action: Int, ex: Float, ey: Float, t: Long): MotionEvent {
-            val props = arrayOf(MotionEvent.PointerProperties().apply {
-                id = 0; toolType = MotionEvent.TOOL_TYPE_FINGER
-            })
-            val coords = arrayOf(MotionEvent.PointerCoords().apply {
-                this.x = ex; this.y = ey; pressure = 1f; size = 1f
-            })
-            return MotionEvent.obtain(downTime, t, action, 1, props, coords, 0, 0, 1f, 1f,
-                0, 0, android.view.InputDevice.SOURCE_TOUCHSCREEN, 0)
+        val props = arrayOf(MotionEvent.PointerProperties().apply {
+            id = 0
+            toolType = MotionEvent.TOOL_TYPE_FINGER
+        })
+        val coords = arrayOf(MotionEvent.PointerCoords().apply {
+            this.x = x
+            this.y = y
+            pressure = 1f
+            size = 1f
+        })
+        fun dispatch(action: Int, elapsed: Long) {
+            val event = MotionEvent.obtain(downTime, downTime + elapsed, action, 1, props, coords,
+                0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_TOUCHSCREEN, 0)
+            try {
+                target.dispatchTouchEvent(event)
+            } finally {
+                event.recycle()
+            }
         }
-        val downRet = target.dispatchTouchEvent(ev(MotionEvent.ACTION_DOWN, x, y, downTime))
-        val moveRet = target.dispatchTouchEvent(ev(MotionEvent.ACTION_MOVE, x, y, downTime + press / 3))
-        target.dispatchTouchEvent(ev(MotionEvent.ACTION_MOVE, x, y, downTime + 2 * press / 3))
-        val upRet = target.dispatchTouchEvent(ev(MotionEvent.ACTION_UP, x, y, downTime + press))
-        MainHook.log(
-            "tap $label -> (${x.toInt()},${y.toInt()}) " +
-                "view=${target.javaClass.name.substringAfterLast('.')} " +
-                "${target.width}x${target.height}@(${loc[0]},${loc[1]}) " +
-                "shown=${target.isShown} ret=$downRet/$moveRet/$upRet"
-        )
+        dispatch(MotionEvent.ACTION_DOWN, 0)
+        dispatch(MotionEvent.ACTION_MOVE, press / 3)
+        dispatch(MotionEvent.ACTION_MOVE, 2 * press / 3)
+        dispatch(MotionEvent.ACTION_UP, press)
     }
 
     /**

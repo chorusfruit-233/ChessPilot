@@ -659,7 +659,8 @@ object EngineLoop {
     }
 
     /** Manual help applies only to this occurrence of the current board. */
-    fun onNeedHelp(code: String, uci: String) = synchronized(pendingLock) {
+    fun onNeedHelp(code: String, uci: String, gameId: String?, fen: String?) = synchronized(pendingLock) {
+        if (gameId != null && gameId != pending.gameId || fen != null && fen != pending.fen) return@synchronized
         if (!hasRecommendation(pending) || lastBestMove != uci) return@synchronized
         autoDispatched = false
         if (code == "promotion") {

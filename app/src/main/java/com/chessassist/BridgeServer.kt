@@ -327,7 +327,10 @@ object BridgeServer {
             }
             "adapter" -> EngineLoop.onHookAdapterStatus(o.optString("status").take(240))
             "ack" -> EngineLoop.onArrowAck(o.optString("drawn").take(5))
-            "help" -> EngineLoop.onNeedHelp(o.optString("code").take(64), o.optString("move").take(5))
+            "help" -> EngineLoop.onNeedHelp(
+                o.optString("code").take(64), o.optString("move").take(5),
+                o.optString("game").ifEmpty { null }, o.optString("fen").ifEmpty { null },
+            )
         }
     }
 }
