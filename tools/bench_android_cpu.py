@@ -5,6 +5,7 @@ Uses Stockfish's fixed-depth bench, one search thread, identical embedded networ
 Alternates run order to reduce warm-up/thermal bias; never changes app settings.
 """
 import argparse
+import hashlib
 import json
 import re
 import shlex
@@ -20,9 +21,25 @@ def shell(adb, words, timeout=300):
     return result.stdout
 
 
-def bench(adb, binary, baseline, depth):
-    flags = ["--chesspilot-baseline"] if baseline else []
-    output = shell(adb, [binary] + flags + ["bench", "16", "1", str(depth), "default", "depth"])
+def find_binary(adb):
+    # On Android 8 through 16 legacyNativeLibraryDir can be the ABI's parent,
+    # the ABI directory itself, or absent from the package dump.
+    paths = shell(adb, ["pm", "path", "com.chessassist"], timeout=30)
+    dirs = [Path(line[len("package:"):]).parent / "lib" for line in paths.splitlines()
+            if line.startswith("package:/") and line.endswith("/base.apk")]
+    package = shell(adb, ["dumpsys", "package", "com.chessassist"], timeout=30)
+    dirs.extend(Path(d) for d in re.findall(
+        r"^\s*(?:legacyNativeLibraryDir|nativeLibraryDir)=(/\S+)", package, re.MULTILINE))
+    candidates = list(dict.fromkeys(str(d / abi / "libstockfish.so") for d in dirs for abi in ("arm64", "")))
+    if candidates:
+        probe = 'for path do if [ -x "$path" ]; then echo "$path"; break; fi; done'
+        found = shell(adb, ["sh", "-c", probe, "_", *candidates], timeout=30).strip()
+        if found in candidates:
+            return found
+    raise RuntimeError("Cannot find the installed ARM64 engine. Supply --binary /data/app/.../lib/arm64/libstockfish.so")
+
+
+def parse_bench(output, baseline):
     def number(label):
         match = re.search(r"^" + label + r"\s*:\s*(\d+)\s*$", output, re.MULTILINE)
         if not match:
@@ -31,9 +48,31 @@ def bench(adb, binary, baseline, depth):
     cpu = re.search(r"^info string ChessPilot CPU (\S+)", output, re.MULTILINE)
     if not cpu:
         raise RuntimeError("Engine does not contain the ChessPilot CPU dispatcher")
+    if cpu.group(1) not in (("armv8",) if baseline else ("armv8", "armv8-dotprod")):
+        raise RuntimeError("Unexpected CPU dispatch: " + cpu.group(1))
+    replies = re.findall(r"^bestmove ([^\r\n]+)", output, re.MULTILINE)
+    if len(replies) != 51:
+        raise RuntimeError(f"Expected 51 Stockfish 19 positions, got {len(replies)} replies")
     return {"path": "baseline" if baseline else "auto", "cpu": cpu.group(1),
+            "positions": len(replies),
+            "replies_sha256": hashlib.sha256("\n".join(replies).encode("utf-8")).hexdigest(),
             "ms": number("Total time \\(ms\\)"), "nodes": number("Nodes searched"),
             "nps": number("Nodes/second")}
+
+
+def bench(adb, binary, baseline, depth):
+    flags = ["--chesspilot-baseline"] if baseline else []
+    output = shell(adb, [binary] + flags + ["bench", "16", "1", str(depth), "default", "depth"])
+    return parse_bench(output, baseline)
+
+
+def verify(rows):
+    if any(row["ms"] <= 0 or row["nps"] <= 0 or row["nodes"] <= 0 for row in rows):
+        raise RuntimeError("Invalid bench timing or node count")
+    if len({row["nodes"] for row in rows}) != 1:
+        raise RuntimeError("Single-thread fixed-depth node counts differ")
+    if len({row["replies_sha256"] for row in rows}) != 1:
+        raise RuntimeError("Best moves or ponder replies differ between runs")
 
 
 def main():
@@ -46,24 +85,18 @@ def main():
     parser.add_argument("--output", type=Path, help="Write raw measurements and comparison as JSON")
     args = parser.parse_args()
     adb = [args.adb] + (["-s", args.serial] if args.serial else [])
-    binary = args.binary
-    if not binary:
-        package = shell(adb, ["dumpsys", "package", "com.chessassist"], timeout=30)
-        directory = re.search(r"^\s*(?:legacyNativeLibraryDir|nativeLibraryDir)=(\S+)", package, re.MULTILINE)
-        if not directory:
-            parser.error("Cannot find installed ChessPilot engine; supply --binary /data/app/.../lib/arm64/libstockfish.so")
-        binary = directory.group(1).rstrip("/") + "/libstockfish.so"
+    binary = args.binary or find_binary(adb)
     print("Warm-up: baseline and auto (stop the app's engine service first).", flush=True)
-    bench(adb, binary, True, args.depth)
-    bench(adb, binary, False, args.depth)
+    warmup = [bench(adb, binary, baseline, args.depth) for baseline in (True, False)]
+    verify(warmup)
     rows = []
     for round_index in range(args.repeats):
         for baseline in ([True, False] if round_index % 2 == 0 else [False, True]):
             row = bench(adb, binary, baseline, args.depth)
             rows.append(row)
             print(f"{row['path']:8s} {row['cpu']:14s} {row['nps']:>10,d} nodes/s  {row['ms']} ms", flush=True)
-    if len({row["nodes"] for row in rows}) != 1:
-        raise RuntimeError("Single-thread fixed-depth node counts differ; inspect correctness before comparing speed")
+    verify(warmup + rows)
+    print("Verified all 51 best moves, ponder replies and node counts across all runs.")
     medians = {kind: statistics.median(row["nps"] for row in rows if row["path"] == kind)
                for kind in ("baseline", "auto")}
     comparison = {"depth": args.depth, "threads": 1, "hash_mb": 16, "runs": rows,
