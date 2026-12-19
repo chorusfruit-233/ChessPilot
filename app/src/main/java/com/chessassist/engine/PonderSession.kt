@@ -49,6 +49,20 @@ internal class PonderSession(
             limits.depth == 0 && elapsed < limits.movetimeMs
     }
 
+    /** Only poll progress while a search is running. A completed result waits
+     * precisely for its time gate, then remains available without any timer. */
+    @Synchronized fun nextUpdateMs(now: Long = System.nanoTime()): Long? {
+        if (stopFlag.get()) return null
+        val elapsed = elapsedMs(now)
+        if (thread?.isAlive == true) {
+            val deadline = if (limits.depth > 0) SEARCH_TIMEOUT_MS else limits.movetimeMs + RESULT_GRACE_MS
+            return (deadline - elapsed).coerceIn(1L, 150L)
+        }
+        return (limits.movetimeMs - elapsed).takeIf {
+            it > 0 && limits.depth == 0 && completed != null && completed?.uci != "(none)"
+        }
+    }
+
     private fun elapsedMs(now: Long) = TimeUnit.NANOSECONDS.toMillis(now - startedAtNanos)
 
     @Synchronized fun cancel() {
@@ -97,6 +111,7 @@ internal class PonderSession(
 
         /** Stockfish omits en-passant targets that no adjacent pawn can use. */
         internal fun samePosition(a: String, b: String): Boolean {
+            if (a == b && a.count { it == ' ' } == 5 && a.count { it == '/' } == 7) return true
             fun key(fen: String): List<String>? {
                 val parts = fen.trim().split(Regex("\\s+")).toMutableList()
                 if (parts.size != 6) return null

@@ -1,6 +1,7 @@
 package com.chessassist
 
 import android.content.Context
+import com.chessassist.engine.EngineLoop
 
 data class PonderLimits(val movetimeMs: Long = 700L, val depth: Int = 0) {
     fun label(): String = if (depth > 0) "深度${depth}层" else "${movetimeMs}ms"
@@ -71,7 +72,17 @@ object BridgeSettings {
      * job is live, the overlay shows the prediction, prepared reply and depth.
      */
     @Volatile var ponderEnabled: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            EngineLoop.onPonderSettingsChanged()
+        }
     @Volatile var ponderLimits = PonderLimits()
+        set(value) {
+            if (field == value) return
+            field = value
+            EngineLoop.onPonderSettingsChanged()
+        }
 
     /**
      * Compute backend: [BACKEND_LOCAL] (phone engine only), [BACKEND_AUTO]

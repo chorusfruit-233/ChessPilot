@@ -40,7 +40,6 @@ class PonderAutoplayTest {
         BridgeSettings.backend = BridgeSettings.BACKEND_LOCAL
         set(EngineLoop, "client", main)
         set(EngineLoop, "ponderClient", ponder)
-        set(EngineLoop, "settleFen", null)
         set(EngineLoop, "lastPonderHit", null)
         set(EngineLoop, "lastResultFromPonder", false)
         set(EngineLoop, "lastPonderMove", "e7e5")
@@ -291,15 +290,22 @@ class PonderAutoplayTest {
             // An unchanged live frame and an attempted manual replay cannot
             // clear the sticky result or revive the discarded recommendation.
             EngineLoop.onPosition(target, "w", "w", history + "e7e5", board.gameId)
-            val after = EngineLoop.lastLoopAt
+            // A finished game parks the worker until a new board arrives.
             val deadline = System.nanoTime() + 1_000_000_000L
-            while (EngineLoop.lastLoopAt <= after && System.nanoTime() < deadline) Thread.sleep(10)
-            assertTrue("Worker did not tick after cancellation", EngineLoop.lastLoopAt > after)
+            while (worker?.state != Thread.State.WAITING && System.nanoTime() < deadline) Thread.sleep(5)
+            assertEquals(Thread.State.WAITING, worker?.state)
             EngineLoop.playPendingBestmove()
             assertEquals("胜利 · 超时", EngineLoop.snapshot().gameResult)
             assertEquals("本局已停止", EngineLoop.snapshot().autoLine)
             assertTrue(commands().none { it.optString("t") in listOf("bestmove", "play", "ponder") })
             assertEquals(1, main.analyses.get())
+
+            // Prove that a parked worker wakes on a new game, even at the same FEN.
+            val next = FakeEngine()
+            set(EngineLoop, "client", next)
+            EngineLoop.onPosition(target, "w", "w", history + "e7e5", "after-timeout")
+            assertEquals("after-timeout", waitForCommand().getString("game"))
+            assertEquals(1, next.analyses.get())
         } finally {
             cancelled.countDown()
         }
@@ -638,6 +644,35 @@ class PonderAutoplayTest {
             release.countDown()
             waiting.join(2000)
         }
+    }
+
+    @Test fun renderedBoardConfirmsAConstructorSnapshotOnce() {
+        val board = StateBridge()
+        val owner = Any()
+        val model = NativeSetup(source, emptyList(), false)
+        val state = NativeState(NativeFen(source), model, NativeColor.WHITE, NativeColor.BLACK, emptyList())
+        board.onBoardSetup(owner, model = model)
+        board.onGameState(state)
+        val raw = get<JSONObject>(BridgeClient, "lastSnapshot")
+        assertFalse(raw.optBoolean("rendered"))
+        board.onRenderedState(owner, state)
+        val live = get<JSONObject>(BridgeClient, "lastSnapshot")
+        assertTrue(live.getBoolean("rendered"))
+        board.onFen(NativeFen(source))
+        assertSame(live, get<JSONObject>(BridgeClient, "lastSnapshot"))
+        board.onFen(NativeFen(target))
+        assertFalse(get<JSONObject>(BridgeClient, "lastSnapshot").optBoolean("rendered"))
+    }
+
+    @Test fun unconfirmedFrameReplacedBeforeSettlingDoesNotReachSearch() {
+        set(EngineLoop, "ponderSession", null)
+        val wrong = target.replace("4p3", "3p4")
+        EngineLoop.onPosition(wrong, "w", "w", emptyList(), "flap")
+        startWorker()
+        Thread.sleep(80)
+        EngineLoop.onPosition(target, "w", "w", history + "e7e5", "flap", rendered = true)
+        assertEquals(target, waitForCommand().getString("fen"))
+        assertEquals(1, main.analyses.get())
     }
 
     @Test fun duplicateFramesStayDeduplicatedButHistoryMutationPublishesACorrection() {

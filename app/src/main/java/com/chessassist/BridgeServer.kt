@@ -308,6 +308,7 @@ object BridgeServer {
                     moves = moves,
                     gameId = game,
                     end = end,
+                    rendered = o.optBoolean("rendered"),
                     clocks = if (o.has("clockAt")) MatchClocks(
                         o.optLong("whiteMs", -1), o.optLong("blackMs", -1), o.optLong("clockAt", -1),
                     ) else null,

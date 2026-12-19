@@ -20,6 +20,7 @@ class StateBridge(
     private data class Board(
         val id: String = UUID.randomUUID().toString(), val fen: String? = null,
         val user: String? = null, val orientation: String? = null, val end: GameEnd? = null,
+        val rendered: Boolean = false,
     ) {
         fun isPlayable(game: String?, position: String) = id == game && fen == position && end == null
     }
@@ -114,9 +115,12 @@ class StateBridge(
         }
     }
 
-    private fun updatePosition(fen: String?, user: String?, orientation: String?) {
+    private fun updatePosition(fen: String?, user: String?, orientation: String?, rendered: Boolean = false) {
         val changedColor = board.user != user
-        board = board.copy(fen = fen, user = user, orientation = orientation)
+        board = board.copy(
+            fen = fen, user = user, orientation = orientation,
+            rendered = rendered || (fen == board.fen && board.rendered),
+        )
         BridgeAccess.boardColor = orientation ?: user
         if (changedColor) {
             CommandLoop.cancelPendingMove()
@@ -154,7 +158,7 @@ class StateBridge(
 
     private fun publishSnapshot() {
         BridgePublisher.publishSnapshot(
-            board.fen, lastUserColor, lastTurnColor, lastMoves, board.id, board.end, timers[controller],
+            board.fen, lastUserColor, lastTurnColor, lastMoves, board.id, board.end, timers[controller], board.rendered,
         )
     }
 
@@ -173,7 +177,7 @@ class StateBridge(
             val moves = extractMoves(state)       // f = List<Move>
             if (src == "render") setup = stateSetup
             BridgeAccess.lastState = state
-            updatePosition(fen, user, orientation)
+            updatePosition(fen, user, orientation, rendered = src == "render")
             lastTurnColor = turn
             lastMoves = moves
             lastUpdateAt = System.currentTimeMillis()
@@ -241,8 +245,9 @@ class StateBridge(
         BridgePublisher.noteTrigger("fen")
         try {
             val fen = extractFenFrom(fenObj) ?: return@synchronized
+            if (fen == board.fen) return@synchronized
             val turn = fen.split(" ").getOrNull(1)?.lowercase()
-            board = board.copy(fen = fen)
+            board = board.copy(fen = fen, rendered = false)
             lastTurnColor = turn
             lastUpdateAt = System.currentTimeMillis()
             publishSnapshot()
@@ -315,7 +320,7 @@ class StateBridge(
     fun acceptExternalFen(fen: String) = synchronized(lock) {
         if (board.end != null || fen == lastFen) return@synchronized
         BridgePublisher.noteTrigger("fb")
-        board = board.copy(fen = fen)
+        board = board.copy(fen = fen, rendered = false)
         lastTurnColor = fen.split(" ").getOrNull(1)?.lowercase()
         lastUpdateAt = System.currentTimeMillis()
         publishSnapshot()

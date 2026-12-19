@@ -11,6 +11,7 @@ import java.text.SimpleDateFormat
 import java.util.ArrayDeque
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -44,6 +45,9 @@ object EngineLoop {
     const val STATE_FAILED = "failed"
 
     private val running = AtomicBoolean(false)
+    private val changes = WorkerSignal()
+
+    internal fun onPonderSettingsChanged() = changes.signal()
     @Volatile private var client: EngineClient? = null
     /**
      * Ponder's own engine process (P0 isolation): ponder search/ponderhit/stop
@@ -116,7 +120,8 @@ object EngineLoop {
     private data class Position(
         val fen: String? = null, val user: String? = null, val turn: String? = null,
         val moves: List<String> = emptyList(), val gameId: String? = null, val end: GameEnd? = null,
-        val clocks: MatchClocks? = null, val recentFens: List<String> = emptyList(),
+        val clocks: MatchClocks? = null, val rendered: Boolean = false,
+        val firstSeenNs: Long = System.nanoTime(), val recentFens: List<String> = emptyList(),
     )
 
     @Volatile private var pending = Position()
@@ -189,6 +194,7 @@ object EngineLoop {
         // Bump FIRST: a stale worker must fail their next generation check even if
         // someone restarts the service before they finish unwinding.
         workerGen++
+        changes.signal()
         note("正在停止…")
         ensurePonderStopped()
         lastPushedPonderKey = null
@@ -334,6 +340,10 @@ object EngineLoop {
                     }
                 } catch (t: Throwable) {
                     Log.w(TAG, "ponder thread died: ${t.message?.take(80)}")
+                } finally {
+                    // The reader released the stream. A waiting hit can now use the result.
+                    session.thread = null
+                    changes.signal()
                 }
             }, "ponder").apply { isDaemon = true }
             val started = synchronized(pendingLock) {
@@ -512,28 +522,41 @@ object EngineLoop {
         ensurePonderStopped()
         try { client?.stop() } catch (_: Throwable) {}
         client = null
+        changes.signal()
     }
 
     /** Last known colors (for the stale banner: whose turn are we waiting on?). */
     @Volatile private var lastUserColor: String? = null
     @Volatile private var lastTurnColor: String? = null
 
-    /**
-     * Settle filter: hooks (and Duolingo itself during animations/retries) can emit
-     * a burst of micro-different states within milliseconds. Analysing each burns
-     * 700 ms+ and the resulting command/tap chains cross-fire into a board that has
-     * already moved on — the wedge users see as a frozen game. A fen must survive
-     * this long before it reaches analysis.
-     */
+    // Raw FENs can represent discarded animation frames. Once the live board
+    // renders, or history and the predicted target independently agree, allow
+    // a shorter settling period. The hook still verifies the live board at tap time.
     private const val SETTLE_MS = 250L
-    @Volatile private var settleFen: String? = null
-    @Volatile private var settleSince: Long = 0
+    private const val CONFIRMED_MS = 48L
+
+    private fun settleRemaining(position: Position, fen: String): Long {
+        val session = ponderSession
+        val expected = session != null && BridgeSettings.ponderEnabled &&
+            session.limits == BridgeSettings.ponderLimits &&
+            position.moves.lastOrNull() == session.prediction && session.result?.positionFen != null &&
+            session.matches(fen, position.moves)
+        val confirmed = position.user != null && (position.rendered || expected)
+        val elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - position.firstSeenNs)
+        return (if (confirmed) CONFIRMED_MS else SETTLE_MS) - elapsedMs
+    }
+
+    private fun nextStatusMs(): Long {
+        val elapsed = System.currentTimeMillis() - lastPositionAt
+        return if (elapsed <= STALE_AFTER_MS) STALE_AFTER_MS - elapsed + 1 else 30_000L
+    }
 
     /** A terminal snapshot applies to its entire game, including later render updates. */
     fun onPosition(
         fen: String?, userColor: String?, turnColor: String?, moves: List<String>,
         gameId: String? = null, end: GameEnd? = null, clocks: MatchClocks? = null,
-    ) = receivePosition(Position(fen, userColor, turnColor, moves, gameId, end, clocks))
+        rendered: Boolean = false,
+    ) = receivePosition(Position(fen, userColor, turnColor, moves, gameId, end, clocks, rendered))
 
     private fun receivePosition(position: Position, fromEngine: Boolean = false) {
         val enginesToStop = synchronized(pendingLock) {
@@ -561,7 +584,12 @@ object EngineLoop {
                 previous.fen == fen -> previous.recentFens
                 else -> (previous.recentFens + previous.fen).takeLast(100)
             }
-            pending = position.copy(fen = fen, user = user, turn = turn, end = end, recentFens = recent)
+            val sameBoard = !newGame && previous.fen == fen && previous.user == user
+            pending = position.copy(
+                fen = fen, user = user, turn = turn, end = end, recentFens = recent,
+                firstSeenNs = if (sameBoard) previous.firstSeenNs else position.firstSeenNs,
+                rendered = position.rendered || (sameBoard && previous.rendered),
+            )
             if (position.fen != null) lastPositionAt = System.currentTimeMillis()
             else if (newGame) lastPositionAt = 0
             lastPositionFen = fen
@@ -598,6 +626,7 @@ object EngineLoop {
             }
             cancelled
         }
+        changes.signal()
         // Socket/process teardown can block. Keep snapshot and command gates live.
         for (engine in enginesToStop) {
             try { engine.stop() } catch (e: Exception) { Log.w(TAG, "game end cleanup: $e") }
@@ -663,6 +692,7 @@ object EngineLoop {
     /** Called by [BridgeServer] when the hook (re)connects over loopback TCP. */
     fun onHookConnected() = synchronized(pendingLock) {
         note("对局端已连接（socket 在线）")
+        changes.signal()
         // Hook process restarted (or first connect): its paint/confirm state is
         // gone while our dedupe keys persist. Force-resend so current arrows
         // repaint instead of staying blank until the next move. REPAINT ONLY:
@@ -1051,11 +1081,12 @@ object EngineLoop {
         var lastWaitingDetail: String? = null
         fun isStale(): Boolean = gen != workerGen
         while (running.get() && !isStale()) {
+            val revision = changes.revision
             lastLoopAt = System.currentTimeMillis()
             val position = pending
             try {
                 if (position.end != null) {
-                    Thread.sleep(60)
+                    changes.awaitChange(revision)
                     continue
                 }
                 // Local snapshot: stop() (main thread) nulls `client` and destroys
@@ -1096,8 +1127,7 @@ object EngineLoop {
                 }
                 val (fen, user, turn, moves, gameId) = position
                 if (fen == null) {
-                    maybeNoteStale()
-                    Thread.sleep(60)
+                    changes.awaitChange(revision)
                     continue
                 }
                 // Board identity handles rematches with an identical FEN, including
@@ -1108,7 +1138,6 @@ object EngineLoop {
                     lastAnalysedUser = null
                     lastSkippedFen = null
                     lastWaitingDetail = null
-                    settleFen = null
                     if (legacyStart) {
                         synchronized(pendingLock) { if (isPlayable(position)) clearRecommendation() }
                         ensurePonderStopped()
@@ -1135,20 +1164,12 @@ object EngineLoop {
                 if (!isPlayable(position)) continue
                 if (fen == lastAnalysedFen && user == lastAnalysedUser) {
                     maybeNoteStale()
-                    Thread.sleep(60)
+                    changes.awaitChange(revision, nextStatusMs())
                     continue
                 }
-                // Let micro-flaps settle: a fen that reverts within SETTLE_MS never
-                // reaches analysis (nor the tap chains downstream of it).
-                val now = System.currentTimeMillis()
-                if (fen != settleFen) {
-                    settleFen = fen
-                    settleSince = now
-                    Thread.sleep(60)
-                    continue
-                }
-                if (now - settleSince < SETTLE_MS) {
-                    Thread.sleep(60)
+                val settleMs = settleRemaining(position, fen)
+                if (settleMs > 0) {
+                    changes.awaitChange(revision, settleMs)
                     continue
                 }
                 currentFen = fen
@@ -1190,7 +1211,12 @@ object EngineLoop {
                     // opponent-turn (bot stuck, lesson fetching) must still age
                     // into the stale annotation instead of looking like waiting.
                     maybeNoteStale()
-                    Thread.sleep(200)
+                    val retry = if (BridgeSettings.ponderEnabled && ponderSession == null && lastPonderMove != null) {
+                        (PONDER_START_RETRY_MS - (System.currentTimeMillis() - lastPonderStartFailAt)).coerceAtLeast(1000)
+                    } else Long.MAX_VALUE
+                    changes.awaitChange(revision, minOf(
+                        nextStatusMs(), retry, ponderSession?.nextUpdateMs() ?: Long.MAX_VALUE,
+                    ))
                     continue
                 }
 
@@ -1203,7 +1229,7 @@ object EngineLoop {
                                 if (isPlayable(position)) OverlayManager.showStatus("预测命中，继续思考…", detail)
                             }
                         }
-                        Thread.sleep(60)
+                        changes.awaitChange(revision, ponderSession?.nextUpdateMs() ?: 1L)
                         continue
                     }
                     is PonderHandoff.Ready -> {
@@ -1299,7 +1325,7 @@ object EngineLoop {
                     // position would never be retried until the next move. Back off
                     // briefly; the next tick reads the latest position.
                     Log.w(TAG, "analyse returned null for ${fen.take(30)}…, will retry")
-                    Thread.sleep(500)
+                    changes.awaitChange(revision, 500)
                 }
             } catch (t: Throwable) {
                 // Any failure after stop() is a shutdown race (stop() interrupted
@@ -1320,14 +1346,14 @@ object EngineLoop {
                     lastError = "引擎反复启动失败，已退避 30 秒（NNUE 缺失？）"
                     Log.e(TAG, "engine keeps failing; backing off 30 s")
                     try {
-                        Thread.sleep(30_000)
+                        changes.awaitChange(revision, 30_000)
                     } catch (ie: InterruptedException) {
                         if (!running.get() || isStale()) return
                     }
                     restarts = 0
                 } else {
                     try {
-                        Thread.sleep(1_000L * restarts)
+                        changes.awaitChange(revision, 1_000L * restarts)
                     } catch (ie: InterruptedException) {
                         if (!running.get() || isStale()) return
                     }

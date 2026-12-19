@@ -101,7 +101,7 @@ object BridgeClient {
 
     fun sendPosition(
         fen: String?, userColor: String?, turnColor: String?, moves: List<String>,
-        gameId: String?, end: GameEnd?, clocks: MatchClocks?,
+        gameId: String?, end: GameEnd?, clocks: MatchClocks?, rendered: Boolean,
     ) {
         val obj = JSONObject().apply {
             put("t", "position")
@@ -110,6 +110,7 @@ object BridgeClient {
             put("turn", turnColor ?: "")
             put("moves", moves.joinToString(" "))
             put("game", gameId)
+            if (rendered) put("rendered", true)
             put("end", end?.reason)
             put("outcome", end?.outcome)
             if (clocks != null) {
@@ -164,10 +165,10 @@ object BridgeClient {
     private fun sendLoop() {
         while (running.get()) {
             val obj = try {
-                queue.poll(200, TimeUnit.MILLISECONDS)
+                queue.take()
             } catch (_: InterruptedException) {
                 continue
-            } ?: continue
+            }
             val bytes = try {
                 (obj.toString() + "\n").toByteArray(Charsets.UTF_8)
             } catch (_: Throwable) {
