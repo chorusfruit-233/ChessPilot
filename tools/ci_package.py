@@ -5,6 +5,7 @@ Signing is performed separately with the existing release key. This job needs no
 repository secrets and never creates a new signing identity on the CI runner.
 """
 import argparse
+import gzip
 import hashlib
 import json
 import os
@@ -38,6 +39,24 @@ def extract_tracked(directory, destination, archive):
         source.extractall(destination, filter="data")
 
 
+def package_sources(tree, output, epoch):
+    """Make the archive independent of checkout path, umask, UID and build time."""
+    def canonical(member):
+        member.uid = member.gid = 0
+        member.uname = member.gname = ""
+        member.mtime = epoch
+        if member.isdir():
+            member.mode = 0o755
+        elif member.isfile():
+            member.mode = 0o755 if member.mode & 0o111 else 0o644
+        return member
+
+    with output.open("wb") as target, gzip.GzipFile(
+            filename="", mode="wb", fileobj=target, compresslevel=6, mtime=epoch) as compressed:
+        with tarfile.open(fileobj=compressed, mode="w|") as archive:
+            archive.add(tree, arcname=tree.name, filter=canonical)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
@@ -67,8 +86,7 @@ def main():
         extract_tracked(ROOT, tree, staging / "app.tar")
         extract_tracked(engine, tree / "app/src/main/cpp/stockfish", staging / "engine.tar")
         shutil.copyfile(network, tree / "app/src/main/cpp/stockfish/src" / NET)
-        with tarfile.open(sources, "w:gz", compresslevel=6) as archive:
-            archive.add(tree, arcname=tree.name)
+        package_sources(tree, sources, int(git(ROOT, "show", "-s", "--format=%ct", "HEAD")))
 
     repository = os.environ.get("GITHUB_REPOSITORY")
     run = os.environ.get("GITHUB_RUN_ID")
