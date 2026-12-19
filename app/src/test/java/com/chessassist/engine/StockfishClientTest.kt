@@ -69,6 +69,30 @@ class StockfishClientTest {
         }
     }
 
+    @Test(timeout = 5000) fun stoppedBeforeOrDuringStartupDoesNotLeaveAProcess() {
+        assumeTrue(File("/bin/sh").canExecute())
+        val binary = File.createTempFile("blocked-uci-", ".sh")
+        try {
+            binary.writeText("#!/bin/sh\nwhile read -r line; do :; done\n")
+            assertTrue(binary.setExecutable(true))
+            val engine = StockfishClient(binary, config)
+            val failure = AtomicReference<Throwable?>()
+            val worker = thread(isDaemon = true) {
+                failure.set(runCatching { engine.start() }.exceptionOrNull())
+            }
+            val limit = System.nanoTime() + 2_000_000_000L
+            while (!engine.isRunning() && System.nanoTime() < limit) Thread.sleep(1)
+            engine.stop()
+            worker.join(1000)
+            assertFalse(worker.isAlive)
+            assertFalse(engine.isRunning())
+            assertNotNull(failure.get())
+            assertThrows(IllegalStateException::class.java) { engine.start() }
+        } finally {
+            binary.delete()
+        }
+    }
+
     private fun realEngine(block: (StockfishClient) -> Unit) {
         val path = System.getenv("STOCKFISH_BIN")
         assumeTrue("Set STOCKFISH_BIN to run native integration tests", !path.isNullOrBlank())

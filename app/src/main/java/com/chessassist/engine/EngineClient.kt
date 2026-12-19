@@ -4,6 +4,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** One search at a time per stream. Stop and cancellation may arrive on any thread. */
 internal interface EngineClient {
+    /** One-shot lifecycle. stop() retires a client even if startup is pending. */
     fun start()
     fun stop()
     fun isRunning(): Boolean

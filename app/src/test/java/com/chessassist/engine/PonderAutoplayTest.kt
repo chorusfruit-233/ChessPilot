@@ -96,6 +96,50 @@ class PonderAutoplayTest {
         reader.invoke(BridgeServer, snapshot.toString())
     }
 
+    @Test(timeout = 5000) fun lossOfBoardClosesTheEngineDuringHandshake() {
+        val oldHost = BridgeSettings.pcHost
+        val oldPort = BridgeSettings.pcPort
+        try {
+            java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1")).use { server ->
+                server.soTimeout = 2500
+                BridgeSettings.backend = BridgeSettings.BACKEND_REMOTE
+                BridgeSettings.pcHost = "127.0.0.1"
+                BridgeSettings.pcPort = server.localPort
+                set(EngineLoop, "client", null)
+                EngineLoop.onPosition(target, "w", "w", emptyList(), "connecting")
+                startWorker()
+                server.accept().use { socket ->
+                    socket.soTimeout = 1500
+                    val reader = socket.getInputStream().bufferedReader()
+                    assertEquals("info", JSONObject(reader.readLine()).getString("t"))
+                    // Never answer info. The initial 5.5 s timeout must not be needed.
+                    EngineLoop.onHookDisconnected()
+                    assertNull(reader.readLine())
+                    assertNull(get<Any?>(EngineLoop, "client"))
+                    assertNull(EngineLoop.lastError)
+                    assertEquals(EngineLoop.STATE_RUNNING, EngineLoop.engineState)
+                }
+            }
+        } finally {
+            BridgeSettings.backend = BridgeSettings.BACKEND_LOCAL
+            BridgeSettings.pcHost = oldHost
+            BridgeSettings.pcPort = oldPort
+        }
+    }
+
+    @Test fun staleHelpDoesNotCancelAnotherGamesAutoplay() {
+        main.analysisResult = BestMove("g1f3", null, 20, 16)
+        EngineLoop.onPosition(target, "w", "w", emptyList(), "playing", rendered = true)
+        startWorker()
+        val uci = waitForCommand().getString("move")
+        assertTrue(EngineLoop.snapshot().autoDispatched)
+        EngineLoop.onNeedHelp("stuck", uci, "another", target)
+        EngineLoop.onNeedHelp("stuck", uci, "playing", source)
+        assertTrue(EngineLoop.snapshot().autoDispatched)
+        EngineLoop.onNeedHelp("stuck", uci, "playing", target)
+        assertFalse(EngineLoop.snapshot().autoDispatched)
+    }
+
     @Test fun assignedBlackWaitsForWhiteDespiteTheOpeningModelsOrientation() {
         val board = StateBridge()
         val controller = Any()

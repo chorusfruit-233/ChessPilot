@@ -15,15 +15,20 @@ internal class StockfishClient(
     private val binary: File,
     private val resources: () -> LocalResources,
     private val timeoutMs: Long = 15_000L,
+    private val startupMs: Long = timeoutMs,
 ) : EngineClient {
     constructor(context: Context) : this(
         File(context.applicationInfo.nativeLibraryDir, "libstockfish.so"),
         { LocalResources.read(context) },
+        // Loading and decoding the embedded NNUE can be heavily preempted
+        // during cold boot. This allowance never applies to a search.
+        startupMs = 45_000L,
     )
 
     private val owner = Any()
     private val current = AtomicReference<UciProcess?>()
     private val activePonder = AtomicReference<AtomicBoolean?>()
+    @Volatile private var retired = false
     private var nextSampleNs = 0L
     private var memoryLimited = false
 
@@ -43,13 +48,15 @@ internal class StockfishClient(
     override fun isRunning() = current.get()?.alive == true
 
     override fun start() = synchronized(owner) {
-        check(!isRunning()) { "Stockfish already running" }
+        check(!retired && !isRunning()) { "Stockfish is retired or already running" }
         val process = UciProcess(binary)
         current.set(process)
         try {
+            // stop() can run while ProcessBuilder is returning.
+            check(!retired) { "Stockfish was stopped during startup" }
             cpuVariant = null
             process.send("uci")
-            await(process, "uciok")
+            await(process, "uciok", startupMs)
             configure(process, first = true)
             loadedNnue = "(embedded nn-1a298aa575a0.nnue)"
         } catch (failure: Throwable) {
@@ -58,8 +65,8 @@ internal class StockfishClient(
         }
     }
 
-    private fun await(process: UciProcess, target: String) {
-        val deadline = deadline(timeoutMs)
+    private fun await(process: UciProcess, target: String, budgetMs: Long = timeoutMs) {
+        val deadline = deadline(budgetMs)
         while (true) {
             val line = process.next(deadline)
             if (line == target) return
@@ -181,6 +188,7 @@ internal class StockfishClient(
 
     /** Never wait for the search lock. Closing the process wakes the reader. */
     override fun stop() {
+        retired = true
         current.getAndSet(null)?.close()
     }
 

@@ -21,6 +21,7 @@ internal class RemoteEngineClient : EngineClient {
     private val connection = AtomicReference<Socket?>()
     private val activePonder = AtomicReference<AtomicBoolean?>()
     @Volatile private var replies: EngineReplies? = null
+    @Volatile private var retired = false
     private var reqId = 0
     private var protocol = 1
 
@@ -41,10 +42,11 @@ internal class RemoteEngineClient : EngineClient {
     override fun start() = synchronized(owner) {
         val host = BridgeSettings.pcHost.trim()
         require(host.isNotEmpty()) { "未设置电脑 IP" }
-        check(connection.get() == null) { "Remote engine already started" }
+        check(!retired && connection.get() == null) { "Remote engine is retired or already started" }
         val socket = Socket()
         connection.set(socket)
         try {
+            check(!retired) { "Remote engine stopped during startup" }
             socket.tcpNoDelay = true
             socket.keepAlive = true
             socket.connect(InetSocketAddress(host, BridgeSettings.pcPort), 2500)
@@ -71,6 +73,7 @@ internal class RemoteEngineClient : EngineClient {
     }
 
     override fun stop() {
+        retired = true
         val socket = connection.getAndSet(null)
         replies?.abort()
         try { socket?.close() } catch (_: IOException) {}

@@ -358,29 +358,47 @@ object EngineLoop {
         }
         fun current() = gen == workerGen && clientRevision == revision &&
             !awaitingBoard && pending.gameId == position.gameId && pending.end == null
-        val candidate = if (useRemote()) {
+        // Register before blocking. A disconnect, terminal board, setting
+        // change or shutdown can then close the starting process/socket too.
+        fun launch(engine: EngineClient): EngineClient? {
+            synchronized(pendingLock) {
+                if (!current()) return null
+                client = engine
+            }
             try {
-                RemoteEngineClient().also { it.start() }
+                engine.start()
+            } catch (error: Throwable) {
+                synchronized(pendingLock) {
+                    if (client === engine) client = null
+                    if (!current()) return null
+                }
+                throw error
+            }
+            synchronized(pendingLock) {
+                if (current() && client === engine) {
+                    engineState = STATE_RUNNING
+                    lastError = null
+                    lastBackendUsed = if (engine is RemoteEngineClient) "远程" else "本地"
+                    note("${lastBackendUsed}引擎已就绪 · ${engineResLine(engine)}")
+                    return engine
+                }
+                if (client === engine) client = null
+            }
+            engine.stop()
+            return null
+        }
+
+        if (useRemote()) {
+            try {
+                return launch(RemoteEngineClient())
             } catch (e: Exception) {
                 synchronized(pendingLock) {
                     if (!current()) return null
                     markRemoteDown(e.message)
                 }
-                null
-            }
-        } else null
-        val ready = candidate ?: StockfishClient(requireNotNull(appContext)).also { it.start() }
-        synchronized(pendingLock) {
-            if (current()) {
-                client = ready
-                engineState = STATE_RUNNING
-                lastBackendUsed = if (candidate == null) "本地" else "远程"
-                note("${lastBackendUsed}引擎已就绪 · ${engineResLine(ready)}")
-                return ready
             }
         }
-        ready.stop()
-        return null
+        return launch(StockfishClient(requireNotNull(appContext)))
     }
 
     /** One-line backend state for the status screen. */
@@ -495,7 +513,8 @@ object EngineLoop {
                 if (colorChanged) BridgeServer.pushClear(gameId)
                 val switchBackend = (newGame || legacyStart) && BridgeSettings.backend != BridgeSettings.BACKEND_LOCAL &&
                     client is StockfishClient
-                if (endedNow || analysis != null || ponderSession?.thread?.isAlive == true || switchBackend) {
+                val startingOldGame = (newGame || legacyStart) && engineState == STATE_STARTING
+                if (endedNow || startingOldGame || analysis != null || ponderSession?.thread?.isAlive == true || switchBackend) {
                     detachClient()
                 } else {
                     ponderSession?.cancel()
@@ -613,6 +632,7 @@ object EngineLoop {
     private fun pauseForBoard() {
         if (awaitingBoard || pending.fen == null || pending.end != null) return
         awaitingBoard = true
+        lastError = null
         autoDispatched = false
         lastPushedPonderKey = null
         BridgeServer.discardQueuedMoves()
@@ -1188,7 +1208,7 @@ object EngineLoop {
                 if (!isPlayable(position)) continue
                 lastError = t.toString().take(200)
                 engineState = STATE_FAILED
-                Log.e(TAG, "loop error: $t")
+                note("引擎错误 · $lastError")
                 synchronized(pendingLock) {
                     if (isStale()) return
                     closeAsync(detachClient())
