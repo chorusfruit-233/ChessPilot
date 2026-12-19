@@ -24,6 +24,7 @@ import android.text.TextUtils
 import android.text.TextWatcher
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.WindowInsets
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -149,16 +150,18 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         BridgeSettings.load(this)
 
-        window.statusBarColor = Ui.BG
-        window.navigationBarColor = Ui.BG
-
         fun dp(v: Int): Int = Ui.dp(this, v.toFloat())
         val pad = dp(16)
 
-        val content = LinearLayout(this).apply {
+        val content = object : LinearLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val available = MeasureSpec.getSize(widthMeasureSpec)
+                val width = minOf(available, dp(560))
+                super.onMeasure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), heightMeasureSpec)
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
-            // 分组展开/折叠 200ms 高度动画（设计规范 §5）
         }
 
         // ================= Header =================
@@ -182,7 +185,7 @@ class MainActivity : Activity() {
             setPadding(dp(12), 0, 0, 0)
         }
         titleCol.addView(TextView(this).apply {
-            text = "ChessPilot"
+            setText(R.string.app_name)
             textSize = 20f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Ui.T1)
@@ -193,7 +196,7 @@ class MainActivity : Activity() {
             val vn = packageManager.getPackageInfo(packageName, 0).versionName ?: ""
             if (vn.isNotEmpty()) {
                 header.addView(TextView(this).apply {
-                    text = "v$vn"
+                    text = getString(R.string.version, vn)
                     textSize = 11f
                     typeface = Typeface.MONOSPACE
                     setTextColor(Ui.GOLD)
@@ -461,7 +464,8 @@ class MainActivity : Activity() {
         }
         inputRow.addView(hostInput, LinearLayout.LayoutParams(0, dp(42), 1.6f))
         portInput = Ui.input(this, "端口 41718", numeric = true).apply {
-            setText(BridgeSettings.pcPort.toString())
+            // The PC endpoint uses ASCII digits even with a different device locale.
+            setText(String.format(java.util.Locale.ROOT, "%d", BridgeSettings.pcPort))
             addTextChangedListener(saveOnType { s ->
                 BridgeSettings.pcPort = s.toIntOrNull()?.coerceIn(1, 65535) ?: 41718
             })
@@ -545,7 +549,7 @@ class MainActivity : Activity() {
 
         // ================= 脚注 =================
         content.addView(TextView(this).apply {
-            text = "GPL-3.0 · 仅供学习和研究\n使用辅助工具可能违反多邻国服务条款"
+            setText(R.string.footer)
             textSize = 11f
             setTextColor(Ui.T3)
             gravity = Gravity.CENTER
@@ -557,11 +561,21 @@ class MainActivity : Activity() {
         // 宽屏适配：内容列 max 560dp 居中（设计规范 §3）
         val frame = FrameLayout(this)
         frame.addView(content, FrameLayout.LayoutParams(
-            Ui.contentWidth(this), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL
         ))
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Ui.BG)
             addView(frame)
+        }
+        // Android 15+ lays the window behind system bars. Include the
+        // keyboard so the last setting remains reachable on a narrow screen.
+        if (Build.VERSION.SDK_INT >= 35) {
+            scroll.setOnApplyWindowInsetsListener { view, insets ->
+                val mask = WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime()
+                val safe = insets.getInsets(mask)
+                view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+                insets
+            }
         }
         setContentView(scroll)
 
@@ -891,7 +905,7 @@ class MainActivity : Activity() {
     }
 
     override fun onStop() {
-        OverlayManager.controlStopped(applicationContext)
+        OverlayManager.controlStopped()
         super.onStop()
     }
 

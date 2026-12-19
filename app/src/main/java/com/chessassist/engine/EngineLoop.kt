@@ -7,9 +7,9 @@ import com.chessassist.BridgeSettings
 import com.chessassist.OverlayManager
 import io.github.a1175815821.chesspilot.GameEnd
 import io.github.a1175815821.chesspilot.MatchClocks
-import java.text.SimpleDateFormat
+import java.time.LocalTime
+import java.time.format.DateTimeFormatter
 import java.util.ArrayDeque
-import java.util.Date
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -140,7 +140,7 @@ object EngineLoop {
     private val eventsLock = Any()
     private val events = ArrayDeque<String>()
 
-    private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val timeFmt = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT)
 
     fun start(context: Context) = synchronized(pendingLock) {
         if (!running.compareAndSet(false, true)) return
@@ -683,9 +683,7 @@ object EngineLoop {
 
     private fun note(msg: String) {
         Log.i(TAG, msg)
-        // SimpleDateFormat is not thread-safe: note() is called from the engine
-        // worker, bridge and main threads — serialize the format call.
-        val line = synchronized(timeFmt) { "${timeFmt.format(Date())} $msg" }
+        val line = LocalTime.now().format(timeFmt) + " " + msg
         synchronized(eventsLock) {
             events.addLast(line)
             while (events.size > MAX_EVENTS) events.removeFirst()

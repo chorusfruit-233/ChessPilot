@@ -7,11 +7,13 @@ import com.chessassist.engine.EngineLoop
 
 /** A single owner for the listener, engine, notification and overlay. */
 class AssistService : Service() {
+    private val overlay = OverlayManager.Session()
+
     override fun onCreate() {
         super.onCreate()
         startForeground(Notify.NOTIF_ID, Notify.serviceNotification(this))
         BridgeSettings.load(this)
-        OverlayManager.start(this)
+        overlay.start(this)
         EngineLoop.start(applicationContext)
         BridgeServer.start()
     }
@@ -29,7 +31,7 @@ class AssistService : Service() {
     override fun onDestroy() {
         BridgeServer.stop()
         EngineLoop.stop()
-        OverlayManager.release()
+        overlay.release()
         super.onDestroy()
     }
 

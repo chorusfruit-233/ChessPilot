@@ -28,6 +28,7 @@ import android.widget.TextView
 import com.chessassist.engine.ChessMath
 import com.chessassist.engine.EngineLoop
 import com.chessassist.ui.Ui
+import java.lang.ref.WeakReference
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -41,9 +42,8 @@ object OverlayManager {
     private val lock = Any()
     private var latest = Banner()
     private var scheduled = false
-    private var running = false
+    private var owner: WeakReference<Session>? = null
     private var controls = 0
-    private var window: BannerWindow? = null
     @Volatile private var spinning = false
 
     private data class Banner(
@@ -57,70 +57,89 @@ object OverlayManager {
 
     /** Main-thread lifecycle callbacks. More than one activity can be started
      * during a rotation or when the user opens a notification in split screen. */
-    fun start(context: Context) {
-        synchronized(lock) { running = true }
-        attachIfNeeded(context.applicationContext)
-    }
-
     fun controlStarted() {
         controls++
-        detach()
+        owner?.get()?.reconcile()
     }
 
-    fun controlStopped(context: Context) {
+    fun controlStopped() {
         controls = (controls - 1).coerceAtLeast(0)
-        attachIfNeeded(context.applicationContext)
+        owner?.get()?.reconcile()
     }
 
-    fun release() {
-        synchronized(lock) {
-            running = false
-            latest = Banner()
-            scheduled = false
-            main.removeCallbacks(render)
+    // The service owns the window, including its display context. No static
+    // reference should keep either alive after the service has gone away.
+    class Session {
+        private lateinit var app: Context
+        private var window: BannerWindow? = null
+
+        fun start(context: Context) {
+            app = context.applicationContext
+            synchronized(lock) { owner = WeakReference(this) }
+            reconcile()
         }
-        detach()
-    }
 
-    private fun attachIfNeeded(app: Context) {
-        if (!running || controls > 0 || window != null || !Settings.canDrawOverlays(app)) return
-        try {
-            val context = if (Build.VERSION.SDK_INT >= 30) {
-                val display = app.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
-                    ?: return
-                app.createDisplayContext(display).createWindowContext(LayoutParams.TYPE_APPLICATION_OVERLAY, null)
-            } else app
-            val created = BannerWindow(context)
+        fun release() {
+            synchronized(lock) {
+                if (owner?.get() === this) {
+                    owner = null
+                    latest = Banner()
+                    scheduled = false
+                    main.removeCallbacks(render)
+                }
+            }
+            detach()
+        }
+
+        internal fun reconcile() {
+            if (controls > 0 || !Settings.canDrawOverlays(app)) {
+                detach()
+                return
+            }
+            if (window != null) return
+            try {
+                val context = if (Build.VERSION.SDK_INT >= 30) {
+                    val display = app.getSystemService(DisplayManager::class.java)?.getDisplay(Display.DEFAULT_DISPLAY)
+                        ?: return
+                    app.createDisplayContext(display).createWindowContext(LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+                } else app
+                val created = BannerWindow(context)
+                val current = synchronized(lock) { latest }
+                created.bind(current)
+                created.show()
+                window = created
+                spinning = current.thinking
+            } catch (e: RuntimeException) {
+                android.util.Log.w("ChessPilot", "Could not attach overlay", e)
+            }
+        }
+
+        private fun detach() {
+            window?.dismiss()
+            window = null
+            spinning = false
+        }
+
+        internal fun refresh() {
+            val visible = window ?: return
             val current = synchronized(lock) { latest }
-            created.bind(current)
-            created.show()
-            window = created
+            visible.bind(current)
             spinning = current.thinking
-        } catch (e: RuntimeException) {
-            android.util.Log.w("ChessPilot", "Could not attach overlay", e)
         }
-    }
-
-    private fun detach() {
-        window?.dismiss()
-        window = null
-        spinning = false
     }
 
     private val render = Runnable {
-        val current = synchronized(lock) {
+        val session = synchronized(lock) {
             scheduled = false
-            latest
+            owner?.get()
         }
-        val visible = window ?: return@Runnable
-        visible.bind(current)
-        spinning = current.thinking
+        session?.refresh()
     }
 
     // Ordering is supplied by the engine's position gate. Coalesce rapid
     // transitions instead of guessing which update is newer from its title.
     private fun publish(banner: Banner) = synchronized(lock) {
-        if (!running) return@synchronized
+        if (owner?.get() == null) return@synchronized
         latest = banner
         if (!scheduled) scheduled = main.post(render)
     }
@@ -153,7 +172,8 @@ object OverlayManager {
 
     fun isSpinning() = spinning
 
-    private class BannerWindow(private val context: Context) {
+    private class BannerWindow(context: Context) {
+        private val slop = ViewConfiguration.get(context).scaledTouchSlop
         private val wm = requireNotNull(context.getSystemService(WindowManager::class.java))
         private val prefs = context.getSharedPreferences("chessassist", Context.MODE_PRIVATE)
         private val metrics = context.resources.displayMetrics
@@ -162,7 +182,7 @@ object OverlayManager {
             setColor(color)
             cornerRadius = dp(radius).toFloat()
         }
-        private fun label(size: Float, color: Int, lines: Int) = TextView(context).apply {
+        private fun Context.label(size: Float, color: Int, lines: Int) = TextView(this).apply {
             textSize = size
             setTextColor(color)
             maxLines = lines
@@ -180,14 +200,14 @@ object OverlayManager {
         }
         private val background = pill(Color.parseColor("#F0141A22"), 20)
         private val badgeBg = pill(Ui.GOLD, 6)
-        private val badge = label(11f, Color.WHITE, 1).apply {
+        private val badge = context.label(11f, Color.WHITE, 1).apply {
             background = badgeBg
             setPadding(dp(7), dp(2), dp(7), dp(2))
             paint.isFakeBoldText = true
         }
         private val spinner = SpinView(context)
-        private val title = label(16f, Ui.T1, 2).apply { paint.isFakeBoldText = true }
-        private val detail = label(13f, Ui.T2, 4)
+        private val title = context.label(16f, Ui.T1, 2).apply { paint.isFakeBoldText = true }
+        private val detail = context.label(13f, Ui.T2, 4)
         private val enabledBg = pill(Ui.GOLD, 20)
         private val disabledBg = pill(Ui.TRACK, 20)
         private val play = Button(context).apply {
@@ -257,7 +277,6 @@ object OverlayManager {
         /** Consume DOWN on the banner body to receive subsequent MOVE events.
          * Child buttons keep their own gesture. Clamp before saving offsets. */
         private inner class Drag : View.OnTouchListener {
-            private val slop = ViewConfiguration.get(context).scaledTouchSlop
             private val origin = IntArray(2)
             private var downX = 0f
             private var downY = 0f

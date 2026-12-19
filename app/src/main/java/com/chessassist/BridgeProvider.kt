@@ -10,21 +10,9 @@ import android.os.Process
 import com.chessassist.engine.EngineLoop
 
 /**
- * Cross-process bridge between the LSPosed hook (running inside com.duolingo) and the
- * companion app (running Stockfish). ContentProvider `call()` transport:
- *
- *   hook → "position"  : publish new position (fen, userColor, turnColor, move history)
- *   hook → "ack"       : hook confirms the arrow was drawn
- *   app  ← "fen"       : hook asks for the current FEN (used after process restart)
- *
- * NOTE: live traffic goes over loopback TCP (BridgeServer), NOT here. Duolingo cannot
- * resolve this authority on Android 11+ (package visibility), so this provider is
- * diagnostics-only (adb shell) since the v2 bridge.
- *
- * Security note: exported because the hook runs inside com.duolingo's uid. The payload
- * is non-sensitive (FEN + moves). A signature-level permission would block the hook
- * (different signer), so instead we allowlist caller packages at runtime: only
- * com.duolingo (hook side) and our own package may use the bridge.
+ * ADB diagnostics only. Android checks the DUMP permission at the provider
+ * boundary. Also verify the UID for call(), where the provider is responsible
+ * for checking permissions. Live traffic uses the loopback bridge exclusively.
  */
 class BridgeProvider : ContentProvider() {
 
@@ -38,13 +26,7 @@ class BridgeProvider : ContentProvider() {
 
     private fun isCallerAllowed(): Boolean {
         val uid = Binder.getCallingUid()
-        if (uid == Process.myUid() || uid == SHELL_UID || uid == 0) return true
-        return try {
-            // Android verifies that callingPackage actually belongs to the UID.
-            callingPackage == "com.duolingo"
-        } catch (_: SecurityException) {
-            false
-        }
+        return uid == Process.myUid() || uid == SHELL_UID || uid == 0
     }
 
     override fun call(method: String, arg: String?, extras: android.os.Bundle?): android.os.Bundle? {

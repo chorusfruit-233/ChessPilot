@@ -10,9 +10,9 @@ android {
     defaultConfig {
         applicationId = "com.chessassist"
         minSdk = 27
-        targetSdk = 34
-        versionCode = 17
-        versionName = "0.6.10"
+        targetSdk = 36
+        versionCode = 18
+        versionName = "0.7.0"
         ndk {
             // Stockfish builds for arm64 (NNUE needs NEON); armeabi-v7a optional but slow.
             abiFilters += listOf("arm64-v8a")
@@ -42,7 +42,9 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
         }
     }
     // The bridge tests stub Android logging and UI. CI also runs the UCI
@@ -59,6 +61,8 @@ kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarg
 
 dependencies {
     implementation(project(":module"))
+    // R8 needs the host ABI as a library input. It stays out of the APK.
+    compileOnly("io.github.libxposed:api:102.0.0")
     implementation("com.github.bhlangonijr:chesslib:1.3.6")
     implementation("org.apache.commons:commons-lang3:3.18.0")
     implementation("io.github.libxposed:service:102.0.0")
