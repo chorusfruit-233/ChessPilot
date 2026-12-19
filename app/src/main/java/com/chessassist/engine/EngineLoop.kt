@@ -27,8 +27,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * diagnostics-only.
  *
  * Reliability rules implemented here:
- *  - Analysis is skipped when it's not our turn (FEN side to move != userColor) or the
- *    position didn't change — keeps CPU and battery at zero while idle.
+ *  - The worker sleeps until a board event, setting change or search deadline.
+ *    The opponent's turn can run a bounded prediction if enabled.
  *  - A single analysis slot; a newer position cancels interest in the older one.
  *  - Engine crashes are contained: restart with backoff, request the hook to re-send.
  *  - Arrow + autoplay only ever target the FEN they were computed for (staleness guard).
@@ -69,7 +69,7 @@ object EngineLoop {
      */
     @Volatile private var workerGen = 0L
 
-    // Latest position, guarded by worker-thread confinement (only worker reads/writes).
+    // Last observed position for diagnostics. The immutable pending snapshot drives play.
     @Volatile var currentFen: String? = null
         private set
 
@@ -1052,9 +1052,8 @@ object EngineLoop {
                         synchronized(pendingLock) { if (isPlayable(position)) clearRecommendation() }
                         ensurePonderStopped(gen)
                     }
-                    // New game lifts the remote quarantine: if the previous
-                    // game fell back to local, retry remote now. Drop local
-                    // clients so the loop recreates through the policy.
+                    // A new game can retry the PC. receivePosition has already
+                    // detached the local fallback if necessary.
                     remoteDownSticky = false
                     remoteCoolUntil = 0L
                     note("新开局，已清空上局残留")

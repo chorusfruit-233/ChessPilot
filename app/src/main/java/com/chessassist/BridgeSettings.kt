@@ -56,21 +56,13 @@ object BridgeSettings {
      */
     @Volatile var autoPlayDelayMs: Long = 450L
 
-    /**
-     * Berserk mode: engine runs flat-out (all cores + big hash). Default OFF:
-     * sustained full load heats the phone, and thermal throttling then costs
-     * more Elo than the extra threads gain. For key games / suspected cheaters.
-     */
+    /** Request a larger local thread and hash budget. Thermal and memory
+     * limits still apply. */
     @Volatile var berserk: Boolean = false
 
-    /**
-     * 极限思考 Ponder (think on the opponent's time): while waiting for the
-     * opponent, search our reply to the engine's predicted move; if they play
-     * it, reuse the latest completed search iteration. Default OFF: it runs the CPU
-     * ~100% of the game (heat/battery) instead of ~50%. No restart needed on
-     * toggle — the loop reads this flag live every iteration. While a ponder
-     * job is live, the overlay shows the prediction, prepared reply and depth.
-     */
+    /** On the opponent's turn, search the predicted position with the same
+     * engine. Live updates are previews. Only a finished reply satisfying
+     * [ponderLimits] is eligible for handoff. Changing a limit wakes the worker. */
     @Volatile var ponderEnabled: Boolean = false
         set(value) {
             if (field == value) return
@@ -84,12 +76,8 @@ object BridgeSettings {
             EngineLoop.onPonderSettingsChanged()
         }
 
-    /**
-     * Compute backend: [BACKEND_LOCAL] (phone engine only), [BACKEND_AUTO]
-     * (PC preferred, instant local fallback + reconnect), [BACKEND_REMOTE]
-     * (same mechanics as auto, but the user explicitly wants PC). Default
-     * local: zero behavior change until the user opts in.
-     */
+    /** Local by default. Both PC modes fall back to the phone for the
+     * remainder of a game after a connection failure. */
     @Volatile var backend: String = BACKEND_LOCAL
 
     /** PC engine host (LAN IP) for remote/auto backends. Blank = unset. */
@@ -170,19 +158,11 @@ object BridgeSettings {
         else -> "本地"
     }
 
-    /**
-     * Engine threads for [cores] logical processors. Normal keeps 2 cores free
-     * for the game/UI/socket so taps never stutter; berserk takes everything
-     * (if taps lag under berserk, drop this to cores-1 — one line).
-     */
+    /** Normal mode reserves two cores when possible and uses up to four. */
     fun threadsFor(berserk: Boolean, cores: Int): Int =
         if (berserk) cores.coerceIn(1, 12) else (cores - 2).coerceIn(1, 4)
 
-    /**
-     * Engine hash (MB) for [totalMemMb] device RAM. Normal is safe everywhere;
-     * berserk scales with RAM but never below 128 (too small wastes the mode)
-     * or above 512 (diminishing returns + OOM risk on 4GB phones).
-     */
+    /** Desired hash size in MiB. The client trims it to fit available memory. */
     fun hashMbFor(berserk: Boolean, totalMemMb: Long): Int =
         if (!berserk) 128
         else minOf(512, maxOf(128, (totalMemMb / 10).toInt()))
