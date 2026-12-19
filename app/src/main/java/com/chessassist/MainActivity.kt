@@ -782,16 +782,12 @@ class MainActivity : Activity() {
     // ================= 行为 =================
 
     private fun onToggleService() {
-        if (EngineLoop.engineState == EngineLoop.STATE_STOPPED) {
-            if (Build.VERSION.SDK_INT >= 33 &&
-                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            ) {
-                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-            }
-            startForegroundService(Intent(this, AssistService::class.java))
-        } else {
-            stopService(Intent(this, AssistService::class.java))
+        if (!AssistService.active && Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
+        AssistService.toggle(this)
     }
 
     private fun openDuolingo() {

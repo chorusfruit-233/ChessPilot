@@ -46,6 +46,7 @@ object EngineLoop {
     const val STATE_FAILED = "failed"
 
     private val running = AtomicBoolean(false)
+    val serviceRunning: Boolean get() = running.get()
     private val changes = WorkerSignal()
 
     internal fun onPonderSettingsChanged() {

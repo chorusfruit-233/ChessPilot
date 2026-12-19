@@ -6,4 +6,7 @@
     <string name="notification_title">ChessPilot 正在运行</string>
     <string name="notification_body">点按查看棋盘、推荐着法和引擎状态</string>
     <string name="notification_stop">停止服务</string>
+    <string name="tile_running">服务运行中</string>
+    <string name="tile_stopped">服务已停止</string>
+    <string name="tile_open_app">请打开 ChessPilot 启动引擎服务</string>
 </resources>
