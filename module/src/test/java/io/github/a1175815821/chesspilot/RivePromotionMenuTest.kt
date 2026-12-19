@@ -27,8 +27,13 @@ class RivePromotionMenuTest {
     class Bindings {
         val pawns = listOf(Pawn(), Pawn())
         val choice = NumberProperty()
+        val popup = NumberProperty()
         fun getListProperty(name: String) = PieceList(pawns).takeIf { name == "pieces" }
-        fun getNumberProperty(name: String) = choice.takeIf { name == "promoting_piece_type_db_num" }
+        fun getNumberProperty(name: String) = when (name) {
+            "promoting_piece_type_db_num" -> choice
+            "promoting_column_db_num" -> popup
+            else -> null
+        }
     }
 
     class Machine(val viewModelInstance: Bindings?) {
@@ -53,10 +58,10 @@ class RivePromotionMenuTest {
     @Test fun legacyFiresTheRequestedChoiceOnTheSelectedPawn() {
         val view = View()
         val menu = RivePromotionMenu(null)
-        val choice = menu.choice(view, "W_P_2", 'n') as RivePromotionMenu.Choice.Legacy
+        val choice = menu.choice(view, "W_P_2", 'n', 2) as RivePromotionMenu.Choice.Legacy
         choice.select()
         assertEquals(listOf("promote_trigger_n" to "W_P_2"), view.queued)
-        assertNull(menu.choice(view, "W_P_1", 'n'))
+        assertNull(menu.choice(view, "W_P_1", 'n', 2))
     }
 
     @Test fun dataBindingDismissesOnlyTheOpenedPawnMenuAndKeepsItsPieceValue() {
@@ -64,11 +69,17 @@ class RivePromotionMenuTest {
         val view = View(bindings)
         val menu = RivePromotionMenu(mapOf("W_P_1" to 0, "W_P_2" to 1))
         bindings.pawns[0].open.value = true
-        assertNull(menu.choice(view, "W_P_2", 'n'))
+        assertNull(menu.choice(view, "W_P_2", 'n', 2))
         bindings.pawns[1].open.value = true
-        val choice = menu.choice(view, "W_P_2", 'n') as RivePromotionMenu.Choice.DataBound
+        bindings.popup.value = 3f
+        assertNull(menu.choice(view, "W_P_2", 'n', 2))
+        bindings.popup.value = 2f
+        val choice = menu.choice(view, "W_P_2", 'n', 2) as RivePromotionMenu.Choice.DataBound
         choice.finish(2)
         assertEquals(2f, bindings.choice.value)
+        assertEquals(0f, bindings.popup.value)
+        // The pawn flag can lag one frame. No stale second selection is allowed.
+        assertNull(menu.choice(view, "W_P_2", 'n', 2))
         assertEquals(0, bindings.pawns[0].complete.count)
         assertEquals(1, bindings.pawns[1].complete.count)
     }

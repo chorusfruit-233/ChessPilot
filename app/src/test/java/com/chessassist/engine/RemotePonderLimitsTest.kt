@@ -60,6 +60,11 @@ class RemotePonderLimitsTest {
                         assertEquals("ponderhit", receive().getString("t"))
                         val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
                         send(reply.put("t", "result"))
+                        val alternative = receive()
+                        assertEquals("analyse", alternative.getString("t"))
+                        val allowed = alternative.getJSONArray("searchMoves")
+                        assertEquals(listOf("d2d4", "f1c4"), (0 until allowed.length()).map(allowed::getString))
+                        send(reply.put("id", alternative.getInt("id")).put("uci", "d2d4"))
                         elapsed
                     }
                 }
@@ -68,7 +73,9 @@ class RemotePonderLimitsTest {
                 BridgeSettings.pcPort = server.localPort
                 client.start()
                 val result = client.ponder(source, "e7e5", limits.movetimeMs, limits.depth, AtomicBoolean()) {}
+                val alternative = client.analyse(target, 300, searchMoves = listOf("d2d4", "f1c4"))
                 val elapsed = check.get(5, TimeUnit.SECONDS)
+                assertEquals("d2d4", alternative?.uci)
                 assertEquals("g1f3", result?.uci)
                 assertEquals(target, result?.positionFen)
                 elapsed

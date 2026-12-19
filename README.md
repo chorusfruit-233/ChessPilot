@@ -63,6 +63,8 @@ best-move arrows on the board, optional autoplay — on-device or PC-powered.*
 
 `0.6.9` 适配多邻国 6.107.4。DexKit 会从短局结算处理器定位计时器字段，避免字段改名后棋盘接口初始化失败。
 
+`0.6.10` 修复数据绑定棋盘升变后菜单仍挡住下一步的问题。普通分析和极限思考会在局面均势或领先、我方时间领先时优先避和。无双钟的对局只看局面。使用电脑算力时，请同步更新并重启 [pc_engine.py](pc/pc_engine.py)。
+
 状态页怎么读、装完没反应怎么办 → [docs/USER_GUIDE.md](docs/USER_GUIDE.md)（含故障排查对照表）。
 
 ## 🧪 适配环境

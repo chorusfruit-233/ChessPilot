@@ -34,7 +34,7 @@ interface EngineClient {
     /** False after stop()/failed start: the loop must restart, not reuse, this client. */
     fun isRunning(): Boolean
     /** Analyze `fen`; depth > 0 uses `go depth`, else `go movetime`. Null on failure. */
-    fun analyse(fen: String, movetimeMs: Long, depth: Int = 0): BestMove?
+    fun analyse(fen: String, movetimeMs: Long, depth: Int = 0, searchMoves: List<String> = emptyList()): BestMove?
     /** Search our reply to the predicted move at the given limits. Null on failure. */
     fun ponder(
         fen: String, ponderMove: String, movetimeMs: Long, depth: Int,
@@ -210,7 +210,7 @@ class StockfishClient(private val context: Context) : EngineClient {
      * block stop() (called on the main thread) for up to movetime+grace and ANR.
      * stop() destroys the process, which unblocks readLine (returns null) here.
      */
-    override fun analyse(fen: String, movetimeMs: Long, depth: Int): BestMove? {
+    override fun analyse(fen: String, movetimeMs: Long, depth: Int, searchMoves: List<String>): BestMove? {
         if (!running.get()) return null
         // SF 19 validates strictly: a malformed FEN prints CRITICAL ERROR and
         // TERMINATES the process. A poisoned position would then crash-loop
@@ -224,7 +224,8 @@ class StockfishClient(private val context: Context) : EngineClient {
         synchronized(lock) { r = reader }
         if (r == null) return null
         send("position fen $fen")
-        if (depth > 0) send("go depth $depth") else send("go movetime $movetimeMs")
+        val go = if (depth > 0) "go depth $depth" else "go movetime $movetimeMs"
+        send(if (searchMoves.isEmpty()) go else "$go searchmoves ${searchMoves.joinToString(" ")}")
         var best: BestMove? = null
         var lastScoreCp: Int? = null
         // True when lastScoreCp came from `score mate` (vs `score cp`): mate 0

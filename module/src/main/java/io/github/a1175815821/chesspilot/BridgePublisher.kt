@@ -128,21 +128,21 @@ object BridgePublisher {
     // Metadata corrections, including delayed move history, travel in this key.
     private data class PublishKey(
         val fen: String?, val turn: String?, val user: String?, val moves: List<String>,
-        val gameId: String?, val end: GameEnd?,
+        val gameId: String?, val end: GameEnd?, val timers: PvpTimers?,
     )
     @Volatile private var lastPublishKey: PublishKey? = null
 
     @Synchronized
     fun publishSnapshot(
         fen: String?, userColor: String?, turnColor: String?, moves: List<String>,
-        gameId: String? = null, end: GameEnd? = null,
+        gameId: String? = null, end: GameEnd? = null, timers: PvpTimers? = null,
     ) {
         // FEN construction precedes the game-state constructor. The first FEN
         // therefore often carries the previous history; the completed state must
         // republish its corrected moves even when FEN and both colors are equal.
         // Keep an immutable history copy so later list mutation cannot change the key.
         // (Companion restarts are covered by BridgeClient's reconnect flush.)
-        val key = PublishKey(fen, turnColor, userColor, moves.toList(), gameId, end)
+        val key = PublishKey(fen, turnColor, userColor, moves.toList(), gameId, end, timers)
         if (key == lastPublishKey) {
             pubDup++
             return
@@ -150,7 +150,7 @@ object BridgePublisher {
         lastPublishKey = key
         lastAnalyzedFen = fen
         try {
-            BridgeClient.sendPosition(fen, userColor, turnColor, moves, gameId, end)
+            BridgeClient.sendPosition(fen, userColor, turnColor, moves, gameId, end, timers?.read())
             pubSent++
             MainHook.log("published: $fen  turn=$turnColor user=$userColor")
         } catch (t: Throwable) {

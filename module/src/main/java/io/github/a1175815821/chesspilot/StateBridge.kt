@@ -36,6 +36,7 @@ class StateBridge(
     private var lastMateCheckedFen: String? = null
     private var lastRenderedState: Any? = null
     private val retiredControllers = WeakHashMap<Any, Unit>()
+    private val timers = WeakHashMap<Any, PvpTimers>()
     private val playerColors = WeakHashMap<Any, String>()
 
     @Volatile var lastTurnColor: String? = null
@@ -97,10 +98,17 @@ class StateBridge(
         return current.orientation ?: user
     }
 
-    fun onPlayerColor(owner: Any, color: Any) = synchronized(lock) {
+    fun onPlayerColor(owner: Any, color: Any, pvpSession: Any? = null) = synchronized(lock) {
         val user = colorSymbol(color) ?: return@synchronized
-        if (retiredControllers.containsKey(owner) || playerColors.put(owner, user) == user) return@synchronized
-        if (controller === owner && board.end == null && board.user != user) {
+        if (retiredControllers.containsKey(owner)) return@synchronized
+        val timerChanged = if (pvpSession == null) {
+            timers.remove(owner) != null
+        } else if (timers[owner]?.session === pvpSession) false else {
+            timers[owner] = PvpTimers(pvpSession)
+            true
+        }
+        playerColors[owner] = user
+        if (controller === owner && board.end == null && (board.user != user || timerChanged)) {
             updatePosition(board.fen, user, board.orientation)
             publishSnapshot()
         }
@@ -145,7 +153,9 @@ class StateBridge(
     }
 
     private fun publishSnapshot() {
-        BridgePublisher.publishSnapshot(board.fen, lastUserColor, lastTurnColor, lastMoves, board.id, board.end)
+        BridgePublisher.publishSnapshot(
+            board.fen, lastUserColor, lastTurnColor, lastMoves, board.id, board.end, timers[controller],
+        )
     }
 
     /** Called from the ChessGameState constructor hook. */
@@ -201,6 +211,7 @@ class StateBridge(
         controller?.let(playerColors::get)?.let { saved["assignedColor"] = it }
         board.orientation?.let { saved["orientation"] = it }
         lastTurnColor?.let { saved["turn"] = it }
+        timers[controller]?.session?.let { saved["pvp"] = java.lang.ref.WeakReference(it) }
         saved["moves"] = java.util.ArrayList(lastMoves)
     }
 
@@ -211,6 +222,9 @@ class StateBridge(
         val end = (saved["end"] as? String)?.let { GameEnd(it, saved["outcome"] as? String) }
         val assigned = saved["assignedColor"] as? String
         if (owner != null && assigned != null) playerColors[owner] = assigned
+        if (owner != null) (saved["pvp"] as? java.lang.ref.WeakReference<*>)?.get()?.let {
+            timers[owner] = PvpTimers(it)
+        }
         val user = assigned ?: saved["user"] as? String
         val orientation = saved["orientation"] as? String
         board = Board(saved["game"] as? String ?: board.id, saved["fen"] as? String, user, orientation, end)

@@ -48,6 +48,16 @@ class PonderIntegrationTests(unittest.TestCase):
         self.assertTrue(ready.wait(10), "no prepared reply before the opponent moved")
         return updates
 
+    def test_draw_alternatives_restrict_the_search_even_with_a_depth_default(self):
+        self.engine.depth = 30
+        result = self.engine.analyse(1, TARGET, 100, search_moves=["a2a4", "h2h4"])
+        self.assertIn(result["uci"], ("a2a4", "h2h4"))
+        self.assertIn("go movetime 100 searchmoves a2a4 h2h4", self.commands)
+        before = len(self.commands)
+        for invalid in ([], ["e2e4\nstop"], "h2h4", [None], ["a9b1q"]):
+            self.assertEqual("error", self.engine.analyse(2, TARGET, search_moves=invalid)["t"])
+        self.assertEqual(before, len(self.commands))
+
     def test_reply_is_available_before_hit_and_hit_skips_the_time_budget(self):
         updates = self.prepare()
         self.assertEqual(TARGET, updates[-1]["fen"])

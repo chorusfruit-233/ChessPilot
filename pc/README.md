@@ -59,6 +59,8 @@ UTF-8 JSON，一行一个。`analyse`/`ponder`/`ponderhit`/`stop`/`ping`/`info`
 进，`result`/`ponder_info`/`stopped`/`pong`/`info`/`error` 出。
 每个连接一次只跑一个搜索，新分析先停止本连接的旧任务。
 
+从 0.6.10 开始，手机在避和复查时会在 `analyse` 里附上 `searchMoves`，列表中是允许搜索的 UCI 招法。更新并重启 `pc_engine.py` 后，电脑端会按这个范围和手机给出的时间搜索。旧服务返回候选范围之外的招法时，手机会保留原招。
+
 极限思考会持续回传 `ponder_info`，包含预测后的目标 FEN、预备应招、下一预测、
 分数与深度。0.6.7 的 `ponder` 请求带有 `bounded: true`，电脑端据此执行指定的
 `go depth` 或 `go movetime`。深度为 0 时使用请求的时间。0.6.8 在达到预算时用
