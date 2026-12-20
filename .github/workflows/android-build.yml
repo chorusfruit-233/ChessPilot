@@ -83,12 +83,15 @@ jobs:
           app/build/outputs/apk/release/app-release-unsigned.apk
           --nnue "app/src/main/cpp/stockfish/src/$NET"
 
-      - name: Run mapping regression tests
+      - name: Verify mappings and chess rules
         shell: bash
         run: |
           python3 -m venv "$RUNNER_TEMP/remap-venv"
-          "$RUNNER_TEMP/remap-venv/bin/pip" install 'androguard==3.3.5'
+          "$RUNNER_TEMP/remap-venv/bin/pip" install 'androguard==3.3.5' 'chess==1.11.2'
           "$RUNNER_TEMP/remap-venv/bin/python" -m unittest discover -s tools -v
+          "$RUNNER_TEMP/remap-venv/bin/python" tools/benchmarks/generate_positions.py "$RUNNER_TEMP/positions.tsv"
+          ./gradlew --max-workers=2 --console=plain -I tools/benchmarks/pipeline.init.gradle \
+            :app:verifyPositions -PpilotPositions="$RUNNER_TEMP/positions.tsv"
 
       - name: Package APK, matching source and build provenance
         run: python3 tools/ci_package.py --output dist/github
