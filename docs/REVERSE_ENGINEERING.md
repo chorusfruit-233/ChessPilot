@@ -4,7 +4,8 @@
 
 ChessPilot selects the bundled profiles by the base APK's DEX fingerprint.
 For a different fingerprint, `DexRemapper` uses DexKit 2.3.0 on the installed APK.
-It finds chess model classes using the labels in their `toString()` methods,
+It scans the string markers in a single batch, identifies chess model classes
+from the labels in their `toString()` methods,
 then matches the board and session methods by type, signature and references.
 It checks the layouts used by the state and result readers before installing
 the hooks. The control screen reports the installed version and any failure.
@@ -25,6 +26,26 @@ by running the Kotlin resolver through DexKit's desktop JNI library on the
 actual base APKs. Each profile records the base APK SHA-256. The fingerprint
 is SHA-256 over the DEX entries sorted by name, with one UTF-8 line containing
 name, uncompressed size and CRC32 for each entry.
+
+Only the matching built-in JSON is decoded. For an unfamiliar fingerprint the
+first successful scan stores a single bounded descriptor record in the target
+process's private code cache. Its checksum includes the DEX fingerprint and
+a revision derived from the mapping sources and built-in profiles. The current
+class loader resolves the profile before any hook is installed. A failed cache
+check or an unresolved cached member triggers a fresh scan in the same call.
+
+Run the following command with a supported private base APK on a test device.
+The probe runs the packaged resolver in three separate ART processes. It tests
+the built-in profile, a synthetic unknown fingerprint made by adding a probe
+DEX, and the cached result without a supplied native library. It checks each
+profile against the stored reference. It does not install the target APK.
+
+```bash
+python3 tools/verify_android_remap.py app/build/outputs/apk/release/app-release-unsigned.apk /path/to/base.apk
+```
+
+Use `--serial` to select a device. An x86_64 emulator also needs
+`--dexkit-aar /path/to/dexkit-2.3.0.aar` for its own ABI.
 
 The session controller getter associates the assigned color with its live board.
 The bridge sends that assignment to the engine for turn checks. Rive uses the
@@ -49,8 +70,34 @@ On the legacy Rive layout, the pawn's nested `promote_trigger_q/r/b/n` input
 runs the menu transition and emits `promoted_event`. On the data-bound layout,
 the renderer's piece map identifies the pawn in `pieces`. Once its menu is
 open, ChessPilot applies the native choice and reset, then sends
-`complete_promotion_db_trig` to that pawn's view model. The move history retains
-the full promotion suffix.
+`complete_promotion_db_trig` to that pawn's view model. The board also owns
+`promoting_column_db_num`. Resetting it to zero releases input after a choice.
+Android Rive returns cached property values through `getValue()`. The picker
+uses the runtime's locked property poll where available, checks the active column
+again, and releases only the original popup even when an input reset fails.
+The move history retains the full promotion suffix.
+
+### Exercise the native promotion menu
+
+Use a disposable x86_64 emulator with Android 9 or later, JDK 21, Python 3.11+
+and the [Android build tools](../README.md). Supply the reviewed 6.107.4 base
+APK and the [Rive Android 11.16.3 AAR](https://repo.maven.apache.org/maven2/app/rive/rive-android/11.16.3/rive-android-11.16.3.aar)
+as local files. The probe checks both SHA-256 digests before loading classes.
+Always use your own trusted ChessPilot build.
+
+```bash
+python3 tools/verify_android_promotion.py \
+  app/build/outputs/apk/release/app-release-unsigned.apk \
+  /path/to/base.apk /path/to/rive-android-11.16.3.aar --serial emulator-5554
+```
+
+The probe uses the APK's actual profile, piece values and menu callback. Its
+view accessors wrap the native artboard and state machine. It checks both
+perspectives, all eight files and all four promotion pieces. Each trial also
+presses and releases the next pawn through the state machine. The probe runs
+in a separate ART process, cleans up its temporary files and needs no framework.
+Real host callbacks, screen coordinates and cross-process timing still need a
+live gameplay test.
 
 ## Earlier reference APK: 6.105.2 / versionCode 2497
 

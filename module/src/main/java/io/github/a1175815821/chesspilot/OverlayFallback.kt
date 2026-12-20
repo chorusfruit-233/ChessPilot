@@ -103,8 +103,8 @@ object OverlayFallback {
         // from the RiveAnimationView instance held by the controller. Without it we cannot
         // map squares → pixels, so this fallback only runs when controller exists but
         // cl5.s resolution failed (we have bounds but not the method).
-        val view = RiveViewFinder.bestRiveView() ?: BridgeAccess.riveView ?: return
         mainHandler.post {
+            val view = RiveViewFinder.bestRiveView() ?: return@post
             overlay?.let { o ->
                 arrowSpec = squaresToPoints(view, fromSquare, toSquare)
                 arrowColor = color

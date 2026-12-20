@@ -1,9 +1,38 @@
 package com.chessassist.engine
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import org.junit.Assert.*
 import org.junit.Test
 
 class PonderSessionTest {
+    @Test(timeout = 4000) fun readerWakesTheWorkerForProgressAndExitWithoutPeriodicPolling() {
+        val job = PonderSession(source, "e7e5", listOf("e2e4"), com.chessassist.PonderLimits(700, 20))
+        val release = CountDownLatch(1)
+        val entered = CountDownLatch(1)
+        val events = WorkerSignal()
+        val reader = job.start(events) { update ->
+            update(BestMove("b1c3", null, 20, 8, positionFen = target))
+            entered.countDown()
+            release.await(3, TimeUnit.SECONDS)
+            BestMove("g1f3", null, 20, 20, positionFen = target)
+        }
+        try {
+            assertTrue(entered.await(1, TimeUnit.SECONDS))
+            assertEquals(1L, events.revision)
+            assertTrue(requireNotNull(job.nextUpdateMs()) > 170_000L)
+            assertNull(job.readyResult())
+            release.countDown()
+            events.awaitChange(1L, 1_000L)
+            assertEquals(2L, events.revision)
+            assertNull(job.nextUpdateMs())
+            assertEquals("g1f3", job.readyResult()?.uci)
+        } finally {
+            release.countDown()
+            reader.join(1000L)
+        }
+    }
+
     @Test fun completedReplyBelowTheRequestedDepthCannotBePlayed() {
         val job = PonderSession(source, "e7e5", listOf("e2e4"), com.chessassist.PonderLimits(700, 20))
         job.complete(BestMove("g1f3", null, 20, 19))
@@ -62,6 +91,18 @@ class PonderSessionTest {
         assertFalse(PonderSession.samePosition(
             "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 2",
             "4k3/8/8/3pP3/8/8/8/4K3 w - - 0 2"))
+    }
+
+    @Test fun pinnedEnPassantCapturesAreNotPartOfThePosition() {
+        val noCapture = "k3r3/8/8/3pP3/8/8/8/4K3 w - d6 0 2"
+        val canonical = noCapture.replace(" d6 ", " - ")
+        assertTrue(PonderSession.samePosition(noCapture, canonical))
+        assertTrue(PonderSession.samePosition(canonical, noCapture))
+        // The c5 pawn can still capture, even though the e5 pawn is pinned.
+        val twoPawns = "k3r3/8/8/2PpP3/8/8/8/4K3 w - d6 0 2"
+        assertFalse(PonderSession.samePosition(twoPawns, twoPawns.replace(" d6 ", " - ")))
+        assertFalse(PonderSession.samePosition(noCapture, canonical.replace("0 2", "2 3")))
+        assertFalse(PonderSession.samePosition(noCapture, noCapture.replace(" d6 ", " f6 ")))
     }
 
     @Test fun lessonWithoutHistoryMustMatchEngineTarget() {

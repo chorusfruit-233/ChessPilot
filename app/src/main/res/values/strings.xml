@@ -1,3 +1,12 @@
 <resources>
-    <string name="module_description">Duolingo chess assistant · libxposed API 102 · hot reload</string>
+    <string name="app_name" translatable="false">ChessPilot</string>
+    <string name="version" translatable="false">v%1$s</string>
+    <string name="footer">GPL-3.0 · 仅供学习和研究\n使用辅助工具可能违反多邻国服务条款</string>
+    <string name="module_description">多邻国国际象棋助手 · libxposed API 102 · 支持热重载</string>
+    <string name="notification_title">ChessPilot 正在运行</string>
+    <string name="notification_body">点按查看棋盘、推荐着法和引擎状态</string>
+    <string name="notification_stop">停止服务</string>
+    <string name="tile_running">服务运行中</string>
+    <string name="tile_stopped">服务已停止</string>
+    <string name="tile_open_app">请打开 ChessPilot 启动引擎服务</string>
 </resources>

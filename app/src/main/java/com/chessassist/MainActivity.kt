@@ -1,10 +1,13 @@
 package com.chessassist
 
 import android.Manifest
-import android.animation.LayoutTransition
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
@@ -19,7 +22,9 @@ import android.provider.Settings
 import android.text.Editable
 import android.text.TextUtils
 import android.text.TextWatcher
+import android.util.TypedValue
 import android.view.Gravity
+import android.view.WindowInsets
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
@@ -42,7 +47,7 @@ import com.chessassist.ui.Ui
  * 纯 framework 控件，无新增依赖。状态每秒刷新，无需 adb 即可看清运行状态。
  *
  * 业务行为与旧版一致：四项滑杆映射、开关持久化、后端切换重启引擎、
- * 通知权限请求、onResume 全量同步、OverlayManager.init 仅在服务运行时触发。
+ * 通知权限请求、onResume 全量同步、控制页可见时隐藏悬浮窗。
  */
 class MainActivity : Activity() {
 
@@ -55,10 +60,14 @@ class MainActivity : Activity() {
     private lateinit var winRateTv: TextView
     private lateinit var winBar: Ui.WinBar
     private lateinit var bestSub: TextView
+    private lateinit var forecast: TextView
     private lateinit var board: FenBoardView
     private var pulseAnim: ObjectAnimator? = null
 
     // KV 状态卡
+    private lateinit var details: Ui.Section
+    private lateinit var kvPerformance: TextView
+    private lateinit var kvResponse: TextView
     private lateinit var kvHook: TextView
     private lateinit var kvModule: TextView
     private lateinit var kvNnue: TextView
@@ -76,6 +85,19 @@ class MainActivity : Activity() {
     // 操作与设置
     private lateinit var toggleBtn: Button
     private lateinit var reloadBtn: Button
+    private lateinit var overlayBtn: Button
+    private var toggleRunning: Boolean? = null
+    private var lastBadge = ""
+    private var lastEvents: List<String>? = null
+    private var lastSnapshot: EngineLoop.StatusSnapshot? = null
+    private var lastModuleStatus = ""
+    private var lastReloadBusy = false
+    private var restoringSettings = false
+    private var settingsDirty = false
+    private val persistSettings = Runnable {
+        if (settingsDirty) BridgeSettings.save(this)
+        settingsDirty = false
+    }
     private lateinit var funcSection: Ui.Section
     private lateinit var autoRow: Ui.SwitchRow
     private lateinit var berserkRow: Ui.SwitchRow
@@ -99,36 +121,47 @@ class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
     private val refresh = object : Runnable {
         override fun run() {
-            try {
-                renderStatus(EngineLoop.snapshot())
-                val ev = EngineLoop.recentEvents()
-                eventsSection.preview.text = ev.lastOrNull() ?: "暂无事件"
-                if (eventsSection.open) {
-                    eventsText.text = if (ev.isEmpty()) "暂无事件" else ev.joinToString("\n")
-                    eventsScroll.post { eventsScroll.fullScroll(View.FOCUS_DOWN) }
-                }
-            } catch (_: Throwable) {
+            val snapshot = EngineLoop.snapshot()
+            val module = ModuleConnection.status
+            val busy = ModuleConnection.busy
+            if (snapshot != lastSnapshot || module != lastModuleStatus || busy != lastReloadBusy) {
+                renderStatus(snapshot)
+                lastSnapshot = snapshot
+                lastModuleStatus = module
+                lastReloadBusy = busy
             }
-            ui.postDelayed(this, 1000)
+            val events = EngineLoop.recentEvents()
+            eventsSection.preview.showText(events.lastOrNull() ?: "暂无事件")
+            if (eventsSection.open && events != lastEvents) {
+                val follow = lastEvents == null || !eventsScroll.canScrollVertically(1)
+                eventsText.showText(if (events.isEmpty()) "暂无事件" else events.joinToString("\n"))
+                if (follow) eventsScroll.post { eventsScroll.fullScroll(View.FOCUS_DOWN) }
+                lastEvents = events
+            }
+            ui.postDelayed(this, if (snapshot.searching || busy) 400L else 1000L)
         }
+    }
+
+    private fun TextView.showText(value: String) {
+        if (!TextUtils.equals(text, value)) text = value
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        Notify.ensureChannel(this)
         BridgeSettings.load(this)
-
-        window.statusBarColor = Ui.BG
-        window.navigationBarColor = Ui.BG
 
         fun dp(v: Int): Int = Ui.dp(this, v.toFloat())
         val pad = dp(16)
 
-        val content = LinearLayout(this).apply {
+        val content = object : LinearLayout(this) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val available = MeasureSpec.getSize(widthMeasureSpec)
+                val width = minOf(available, dp(560))
+                super.onMeasure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY), heightMeasureSpec)
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
             setPadding(pad, pad, pad, pad)
-            // 分组展开/折叠 200ms 高度动画（设计规范 §5）
-            layoutTransition = LayoutTransition().apply { setDuration(200) }
         }
 
         // ================= Header =================
@@ -152,7 +185,7 @@ class MainActivity : Activity() {
             setPadding(dp(12), 0, 0, 0)
         }
         titleCol.addView(TextView(this).apply {
-            text = "ChessPilot"
+            setText(R.string.app_name)
             textSize = 20f
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Ui.T1)
@@ -163,7 +196,7 @@ class MainActivity : Activity() {
             val vn = packageManager.getPackageInfo(packageName, 0).versionName ?: ""
             if (vn.isNotEmpty()) {
                 header.addView(TextView(this).apply {
-                    text = "v$vn"
+                    text = getString(R.string.version, vn)
                     textSize = 11f
                     typeface = Typeface.MONOSPACE
                     setTextColor(Ui.GOLD)
@@ -215,16 +248,16 @@ class MainActivity : Activity() {
         moveCap = Ui.caption(this, "最佳招法")
         heroLeft.addView(moveCap)
         bestMoveTv = TextView(this).apply {
-            textSize = 30f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
+            textSize = 27f
+            maxLines = 1
+            setAutoSizeTextTypeUniformWithConfiguration(16, 27, 1, TypedValue.COMPLEX_UNIT_SP)
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(Ui.T1)
         }
         heroLeft.addView(bestMoveTv)
         winRateTv = TextView(this).apply {
-            textSize = 15f
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Ui.T3)
+            textSize = 13f
+            setTextColor(Ui.T2)
         }
         heroLeft.addView(winRateTv)
         winBar = Ui.WinBar(this)
@@ -236,19 +269,23 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(7) })
         heroMid.addView(heroLeft, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
-        board = FenBoardView(this)
+        board = FenBoardView(this).apply { setOnClickListener { showBoard() } }
         heroMid.addView(board, LinearLayout.LayoutParams(dp(112), dp(112)).apply {
             marginStart = dp(14)
         })
         hero.addView(heroMid, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(12) })
+        forecast = Ui.caption(this).apply {
+            setTextColor(Ui.GOLD)
+            visibility = View.GONE
+        }
+        hero.addView(forecast, topMargin(dp(10)))
         content.addView(hero, bottomMargin(dp(12)))
 
         // ================= 连接与引擎状态卡 =================
-        val kvCard = Ui.card(this).apply {
-            setPadding(dp(16), dp(9), dp(16), dp(9))
-        }
+        details = Ui.section(this, "连接与诊断", openDefault = false)
+        val kvCard = details.body
         fun kv(label: String, mono: Boolean = false): TextView {
             val row = Ui.kvRow(this, label)
             if (mono) {
@@ -263,14 +300,16 @@ class MainActivity : Activity() {
         kvHook = kv("Hook 连接")
         kvModule = kv("模块状态")
         kvNnue = kv("NNUE")
-        kvEngine = kv("引擎")
+        kvEngine = kv("引擎配置")
+        kvPerformance = kv("上次搜索")
+        kvResponse = kv("上次响应")
         kvBackend = kv("算力后端")
         kvFen = kv("当前局面", mono = true)
         kvUserColor = kv("执棋颜色")
         kvThink = kv("思考设置")
         kvAuto = kv("自动走棋")
         kvPonder = kv("极限思考")
-        kvHeartbeat = kv("心跳")
+        kvHeartbeat = kv("最近棋盘")
         errorRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -294,7 +333,7 @@ class MainActivity : Activity() {
         kvCard.addView(errorRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(6) })
-        content.addView(kvCard, bottomMargin(dp(20)))
+        kvFen.setOnClickListener { copyFen(EngineLoop.snapshot().fen) }
 
         // ================= 快捷操作 =================
         toggleBtn = Ui.primaryButton(this)
@@ -305,12 +344,14 @@ class MainActivity : Activity() {
             text = "打开多邻国"
             setOnClickListener { openDuolingo() }
         }
-        val overlayBtn = Ui.secondaryButton(this).apply {
+        overlayBtn = Ui.secondaryButton(this).apply {
             text = "悬浮窗授权"
             setOnClickListener {
-                startActivity(
-                    Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
-                )
+                try {
+                    startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+                } catch (_: ActivityNotFoundException) {
+                    startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                }
             }
         }
         quickRow.addView(openDuo, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -325,14 +366,22 @@ class MainActivity : Activity() {
                 renderStatus(EngineLoop.snapshot())
             }
         }
-        content.addView(reloadBtn, topMargin(dp(10)))
-        content.addView(View(this), LinearLayout.LayoutParams(1, dp(20)))
+        kvCard.addView(reloadBtn, topMargin(dp(12)))
+        kvCard.addView(Ui.secondaryButton(this).apply {
+            text = "复制诊断信息"
+            setOnClickListener { copyDiagnostics() }
+        }, topMargin(dp(8)))
+        kvCard.addView(Ui.caption(this, "包含棋盘、搜索数据和最近事件，复制后可自行检查。"), topMargin(dp(8)))
+        content.addView(details.card, topMargin(dp(14)))
+        content.addView(View(this), LinearLayout.LayoutParams(1, dp(12)))
 
         // ================= 功能设置（默认展开） =================
         funcSection = Ui.section(this, "功能设置", openDefault = true)
-        autoRow = Ui.switchRow(this, "自动走棋", "全自动模拟触摸下棋，谨慎使用（ToS 风险）",
+        autoRow = Ui.switchRow(this, "自动走棋", "按推荐招法落子，请遵守对局规则",
             BridgeSettings.autoPlayEnabled) { on ->
+            if (restoringSettings) return@switchRow
             BridgeSettings.autoPlayEnabled = on
+            if (!on) EngineLoop.cancelAutoplay()
             BridgeSettings.save(this@MainActivity)
             autoRow.captionTv.setTextColor(if (on) ChessMath.C_MID else Ui.T3)
             syncFuncPreview()
@@ -340,8 +389,9 @@ class MainActivity : Activity() {
         autoRow.captionTv.setTextColor(if (BridgeSettings.autoPlayEnabled) ChessMath.C_MID else Ui.T3)
         funcSection.body.addView(autoRow.root)
         funcSection.body.addView(Ui.hairline(this))
-        berserkRow = Ui.switchRow(this, "狂暴模式", "极限资源配给强计算，功耗提高",
+        berserkRow = Ui.switchRow(this, "狂暴模式", "增加本地线程和缓存，耗电量更高",
             BridgeSettings.berserk) { on ->
+            if (restoringSettings) return@switchRow
             BridgeSettings.berserk = on
             BridgeSettings.save(this@MainActivity)
             // Live-apply: the loop recreates the engine same-generation.
@@ -351,8 +401,9 @@ class MainActivity : Activity() {
         }
         funcSection.body.addView(berserkRow.root)
         funcSection.body.addView(Ui.hairline(this))
-        ponderRow = Ui.switchRow(this, "极限思考", "提前算好预测后的应招，命中即复用，功耗提高",
+        ponderRow = Ui.switchRow(this, "极限思考", "对手思考时预先搜索，命中后复用完整结果",
             BridgeSettings.ponderEnabled) { on ->
+            if (restoringSettings) return@switchRow
             BridgeSettings.ponderEnabled = on
             BridgeSettings.save(this@MainActivity)
             // No engine restart: the loop reads the flag live every iteration.
@@ -413,7 +464,8 @@ class MainActivity : Activity() {
         }
         inputRow.addView(hostInput, LinearLayout.LayoutParams(0, dp(42), 1.6f))
         portInput = Ui.input(this, "端口 41718", numeric = true).apply {
-            setText(BridgeSettings.pcPort.toString())
+            // The PC endpoint uses ASCII digits even with a different device locale.
+            setText(String.format(java.util.Locale.ROOT, "%d", BridgeSettings.pcPort))
             addTextChangedListener(saveOnType { s ->
                 BridgeSettings.pcPort = s.toIntOrNull()?.coerceIn(1, 65535) ?: 41718
             })
@@ -433,17 +485,33 @@ class MainActivity : Activity() {
         testBtn = Ui.secondaryButton(this).apply {
             text = "测试远程连接"
             setOnClickListener {
+                val host = hostInput.text.toString().trim()
+                val port = portInput.text.toString().toIntOrNull()
+                if (host.isEmpty() || host.length > 64 || host.any(Char::isWhitespace)) {
+                    hostInput.error = "请输入电脑的局域网 IP 或主机名"
+                    hostInput.requestFocus()
+                    return@setOnClickListener
+                }
+                if (port == null || port !in 1..65535) {
+                    portInput.error = "请输入 1 到 65535 之间的端口"
+                    portInput.requestFocus()
+                    return@setOnClickListener
+                }
                 saveHostPort()
                 isEnabled = false
+                text = "正在测试连接…"
                 Thread {
                     val msg = EngineLoop.testRemote()
                     // Success means the new host/port works: re-resolve now so it
                     // takes effect without waiting for a new game.
-                    if (msg.startsWith("远程可用")) {
-                        EngineLoop.restartEngine("远程连通性确认")
-                    }
                     ui.post {
+                        if (isFinishing || isDestroyed) return@post
                         isEnabled = true
+                        text = "测试远程连接"
+                        if (host != BridgeSettings.pcHost || port != BridgeSettings.pcPort) return@post
+                        if (msg.startsWith("远程可用") && BridgeSettings.backend != BridgeSettings.BACKEND_LOCAL) {
+                            EngineLoop.restartEngine("远程连通性确认")
+                        }
                         Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                         try { renderStatus(EngineLoop.snapshot()) } catch (_: Throwable) {}
                     }
@@ -453,13 +521,13 @@ class MainActivity : Activity() {
         advSection.body.addView(testBtn, topMargin(dp(10)))
         advSection.body.addView(Ui.caption(
             this,
-            "自动 = 远程优先，断线秒切本地，下局重连；远程两项发给电脑执行（脚本参数是默认值），上面三项只管本地引擎。"
+            "自动模式优先连接电脑，断线后本局改用手机，下局重连。固定深度开启时，思考时间不生效。走棋间隔对两端都有效。"
         ), topMargin(dp(10)))
         content.addView(advSection.card, bottomMargin(dp(12)))
 
         // ================= 最近事件（折叠） =================
         eventsSection = Ui.section(this, "最近事件", openDefault = false)
-        eventsScroll = ScrollView(this)
+        eventsScroll = ScrollView(this).apply { isNestedScrollingEnabled = true }
         eventsText = TextView(this).apply {
             text = "暂无事件"
             textSize = 12f
@@ -481,7 +549,7 @@ class MainActivity : Activity() {
 
         // ================= 脚注 =================
         content.addView(TextView(this).apply {
-            text = "GPL-3.0 · 仅供研究\n修改多邻国行为违反其 ToS，请用小号折腾"
+            setText(R.string.footer)
             textSize = 11f
             setTextColor(Ui.T3)
             gravity = Gravity.CENTER
@@ -493,11 +561,21 @@ class MainActivity : Activity() {
         // 宽屏适配：内容列 max 560dp 居中（设计规范 §3）
         val frame = FrameLayout(this)
         frame.addView(content, FrameLayout.LayoutParams(
-            Ui.contentWidth(this), ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL
         ))
         val scroll = ScrollView(this).apply {
             setBackgroundColor(Ui.BG)
             addView(frame)
+        }
+        // Android 15+ lays the window behind system bars. Include the
+        // keyboard so the last setting remains reachable on a narrow screen.
+        if (Build.VERSION.SDK_INT >= 35) {
+            scroll.setOnApplyWindowInsetsListener { view, insets ->
+                val mask = WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime()
+                val safe = insets.getInsets(mask)
+                view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
+                insets
+            }
         }
         setContentView(scroll)
 
@@ -517,94 +595,171 @@ class MainActivity : Activity() {
 
     private fun renderStatus(s: EngineLoop.StatusSnapshot) {
         dotTv.setTextColor(s.engineColor)
-        setPulse(s.engineLabel == "启动中…")
-        stateLabel.text = s.engineLabel
-
-        // 模式角标：远程 > 狂暴（与 OverlayManager.applyModeStyle 同契约）
-        val remote = try { EngineLoop.lastBackendUsed == "远程" } catch (_: Throwable) { false }
-        when {
-            remote -> {
-                modeBadge.text = "算力"
-                modeBadge.setTextColor(Color.parseColor("#04331D"))
-                modeBadge.background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#00E676"))
-                    cornerRadius = Ui.dp(this@MainActivity, 6f).toFloat()
-                }
-                modeBadge.visibility = View.VISIBLE
-            }
-            BridgeSettings.berserk -> {
-                modeBadge.text = "狂暴"
-                modeBadge.setTextColor(Color.WHITE)
-                modeBadge.background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#FF5722"))
-                    cornerRadius = Ui.dp(this@MainActivity, 6f).toFloat()
-                }
-                modeBadge.visibility = View.VISIBLE
-            }
-            else -> modeBadge.visibility = View.GONE
+        setPulse(s.searching || EngineLoop.engineState == EngineLoop.STATE_STARTING)
+        stateLabel.showText(if (s.serviceRunning && s.engineLabel == "待机") "服务已启动" else s.engineLabel)
+        val remote = s.serviceRunning && s.nnue != "-" && EngineLoop.lastBackendUsed == "远程"
+        val badge = when {
+            remote -> "远程电脑"
+            s.nnue == "-" && BridgeSettings.backend != BridgeSettings.BACKEND_LOCAL -> BridgeSettings.backendShort()
+            BridgeSettings.berserk -> "本地 · 狂暴"
+            else -> "本地"
         }
-
-        if (s.gameStatus != null) {
-            moveCap.text = s.gameStatus
-            bestMoveTv.text = "——"
-            bestMoveTv.setTextColor(Ui.T3)
-            winRateTv.text = s.gameResult
-            winRateTv.setTextColor(Ui.T2)
-            winBar.set(0f, Ui.T3)
-            bestSub.text = ""
-        } else if (s.bestMove != null) {
-            val ourTurn = s.userColor != null && s.userColor == s.fen.split(' ').getOrNull(1)
-            moveCap.text = if (BridgeSettings.autoPlayEnabled && ourTurn) "自动走棋中" else "最佳招法"
-            bestMoveTv.text = s.bestMove
-            bestMoveTv.setTextColor(if (BridgeSettings.autoPlayEnabled) Ui.GOLD else Ui.T1)
-            winRateTv.text = s.winText
-            val wc = ChessMath.winRateColor(s.winRate01)
-            winRateTv.setTextColor(wc)
-            winBar.set(s.winRate01?.toFloat(), wc)
-            bestSub.text = s.bestAgo
-        } else {
-            moveCap.text = "等待对局"
-            bestMoveTv.text = "——"
-            bestMoveTv.setTextColor(Ui.T3)
-            winRateTv.text = "推荐招法与胜率将显示在这里"
-            winRateTv.setTextColor(Ui.T3)
-            winBar.set(0f, Ui.T3)
-            bestSub.text = ""
+        if (badge != lastBadge) {
+            modeBadge.text = badge
+            modeBadge.setTextColor(if (remote) ChessMath.C_WIN else Ui.GOLD)
+            modeBadge.background = GradientDrawable().apply {
+                setColor(if (remote) 0x2200E676 else Ui.GOLD_DIM)
+                cornerRadius = Ui.dp(this@MainActivity, 7f).toFloat()
+            }
+            modeBadge.visibility = View.VISIBLE
+            lastBadge = badge
         }
-        board.setFen(s.fen, s.userColor)
+        val hasBoard = s.fen != "-"
+        val turn = s.fen.substringAfter(' ', "").firstOrNull()?.toString()
+        val side = when (s.userColor) {
+            "b" -> "执黑"
+            "w" -> "执白"
+            else -> "颜色待确认"
+        }
+        val ourTurn = s.userColor != null && s.userColor == turn
+        val opponent = hasBoard && s.userColor != null && !ourTurn
+        val ready = s.bestMove != null
+        val active = s.serviceRunning && hasBoard && s.gameStatus == null
+        val auto = s.autoDispatched
+        moveCap.showText(when {
+            s.gameStatus != null -> "本局结果"
+            s.awaitingBoard -> "$side · 上次局面"
+            !hasBoard -> if (s.connected) "对局端已连接" else "对局助手"
+            s.fromPonder -> "$side · 预判命中"
+            auto -> "$side · 自动走棋"
+            ourTurn -> "$side · 我方回合"
+            opponent -> "$side · 对手回合"
+            else -> side
+        })
+        bestMoveTv.showText(when {
+            s.gameStatus != null -> s.gameStatus
+            s.awaitingBoard -> if (s.connected) "同步棋盘" else "等待重连"
+            s.bestMove != null -> s.bestMove
+            !s.serviceRunning -> "准备就绪"
+            s.error != null -> "需要检查"
+            !hasBoard -> "等待对局"
+            opponent -> "等待对手"
+            else -> "思考中…"
+        })
+        bestMoveTv.setTextColor(if (auto || s.fromPonder) Ui.GOLD else Ui.T1)
+        val scoreColor = ChessMath.winRateColor(s.winRate01)
+        winRateTv.showText(when {
+            s.gameStatus != null -> s.gameResult
+            ready -> s.winText
+            !s.serviceRunning -> "启动服务后打开多邻国"
+            s.error != null -> "展开连接与诊断查看详情"
+            !s.connected -> "等待多邻国模块连接"
+            s.awaitingBoard -> "收到新局面后继续分析"
+            !hasBoard -> "进入棋局后自动识别"
+            opponent -> if (BridgeSettings.ponderEnabled) "极限思考已开启" else "轮到你时自动分析"
+            else -> if (remote) "电脑引擎正在计算" else "正在分析当前棋盘"
+        })
+        winRateTv.setTextColor(if (ready) scoreColor else Ui.T2)
+        winBar.visibility = if (ready) View.VISIBLE else View.GONE
+        winBar.set(s.winRate01?.toFloat(), scoreColor)
+        bestSub.showText(when {
+            ready -> s.response
+            active -> "更新于 " + s.positionAgo
+            else -> ""
+        })
+        bestSub.visibility = if (bestSub.text.isEmpty()) View.GONE else View.VISIBLE
+        board.setFen(s.fen, s.userColor, s.bestMove)
+        val showForecast = active && !s.awaitingBoard && BridgeSettings.ponderEnabled && (opponent || s.ponderLine.startsWith("预测"))
+        forecast.visibility = if (showForecast) View.VISIBLE else View.GONE
+        if (showForecast) forecast.showText(s.ponderLine)
 
-        kvHook.text = s.hookLine
-        kvHook.setTextColor(if (s.hookLine.startsWith("已连接")) ChessMath.C_WIN else Ui.T2)
-        kvModule.text = ModuleConnection.status
+        details.preview.showText(when {
+            s.error != null -> "查看错误"
+            s.connected -> if (hasBoard) "Hook 在线 · $side" else "Hook 在线"
+            ModuleConnection.canReload() -> "模块已就绪"
+            else -> "Hook 未连接"
+        })
+        details.preview.setTextColor(when {
+            s.error != null -> Ui.DANGER
+            s.connected -> ChessMath.C_WIN
+            else -> Ui.T2
+        })
+        kvHook.showText(s.hookLine)
+        kvHook.setTextColor(if (s.connected) ChessMath.C_WIN else Ui.T2)
+        kvModule.showText(ModuleConnection.status)
         reloadBtn.isEnabled = ModuleConnection.canReload()
-        reloadBtn.text = if (ModuleConnection.busy) "正在热重载…" else "热重载多邻国模块"
-        kvNnue.text = s.nnue
-        kvEngine.text = s.engineResLine
-        kvBackend.text = s.backendLine
-        kvFen.text = s.fen.ifEmpty { "—" }
-        kvUserColor.text = when (s.userColor) {
-            "b" -> "黑方"
-            "w" -> "白方"
-            else -> "待确认"
-        }
-        kvThink.text = s.settingsLine
-        kvAuto.text = s.autoLine
+        reloadBtn.alpha = if (reloadBtn.isEnabled) 1f else 0.55f
+        reloadBtn.showText(if (ModuleConnection.busy) "正在热重载…" else "热重载多邻国模块")
+        kvNnue.showText(s.nnue)
+        kvEngine.showText(s.engineResLine)
+        kvBackend.showText(s.backendLine)
+        kvPerformance.showText(s.performance)
+        kvResponse.showText(s.response)
+        kvFen.showText(if (hasBoard) s.fen else "—")
+        kvFen.isEnabled = hasBoard
+        kvFen.setTextColor(if (hasBoard) Ui.GOLD else Ui.T2)
+        kvFen.contentDescription = if (hasBoard) "复制 FEN，${s.fen}" else "尚无局面"
+        kvUserColor.showText(side)
+        kvThink.showText(s.settingsLine)
+        kvAuto.showText(s.autoLine)
         kvAuto.setTextColor(if (s.autoLine.startsWith("开")) ChessMath.C_MID else Ui.T2)
-        kvPonder.text = s.ponderLine
-        kvHeartbeat.text = buildString {
-            append(s.heartbeatAgo)
-            if (s.staleMinOrNull != null) append("　停滞${s.staleMinOrNull}分")
-            if (s.oursTurnWaiting) append("　轮到你走棋")
-        }
+        kvPonder.showText(s.ponderLine)
+        kvHeartbeat.showText(s.positionAgo)
         kvHeartbeat.setTextColor(if (s.oursTurnWaiting) Ui.GOLD else Ui.T2)
-        if (s.error != null) {
-            errorValue.text = s.error
-            errorRow.visibility = View.VISIBLE
-        } else {
-            errorRow.visibility = View.GONE
+        errorRow.visibility = if (s.error == null) View.GONE else View.VISIBLE
+        if (s.error != null) errorValue.showText(s.error)
+        if (toggleRunning != s.serviceRunning) {
+            Ui.styleToggleButton(toggleBtn, s.serviceRunning)
+            toggleRunning = s.serviceRunning
         }
+    }
 
-        Ui.styleToggleButton(toggleBtn, s.engineLabel != "已停止")
+    private fun showBoard() {
+        val snapshot = EngineLoop.snapshot()
+        if (snapshot.fen == "-") return
+        val large = FenBoardView(this).apply {
+            setFen(snapshot.fen, snapshot.userColor, snapshot.bestMove)
+            isClickable = false
+            contentDescription = "棋盘快照"
+        }
+        val pad = Ui.dp(this, 20f)
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(pad, pad, pad, 0)
+            addView(large, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT))
+            addView(Ui.mono(this@MainActivity, snapshot.fen).apply { setTextIsSelectable(true) }, topMargin(pad / 2))
+        }
+        val dialog = AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+            .setTitle("棋盘快照" + (snapshot.bestMove?.let { " · $it" } ?: ""))
+            .setView(ScrollView(this).apply { addView(content) })
+            .setNegativeButton("关闭", null)
+            .setPositiveButton("复制 FEN") { _, _ -> copyFen(snapshot.fen) }
+            .create()
+        dialog.show()
+        dialog.window?.setLayout((Ui.contentWidth(this) * 0.94f).toInt(), ViewGroup.LayoutParams.WRAP_CONTENT)
+    }
+
+    private fun copyFen(fen: String) {
+        if (fen != "-") copy("FEN", fen)
+    }
+
+    private fun copyDiagnostics() {
+        val host = BridgeSettings.pcHost.trim()
+        val version = packageManager.getPackageInfo(packageName, 0).versionName.orEmpty()
+        val report = buildString {
+            appendLine("ChessPilot $version · Android ${Build.VERSION.RELEASE} · API ${Build.VERSION.SDK_INT}")
+            appendLine("模块  ${ModuleConnection.status}")
+            appendLine("悬浮窗  " + if (Settings.canDrawOverlays(this@MainActivity)) "已授权" else "未授权")
+            appendLine(EngineLoop.statusText())
+            appendLine("最近事件")
+            EngineLoop.recentEvents().forEach { appendLine(it) }
+        }
+        copy("诊断信息", if (host.isEmpty()) report else report.replace(host, "[电脑]"))
+    }
+
+    private fun copy(label: String, value: String) {
+        getSystemService(ClipboardManager::class.java)?.setPrimaryClip(ClipData.newPlainText(label, value))
+        if (Build.VERSION.SDK_INT < 33) Toast.makeText(this, "已复制$label", Toast.LENGTH_SHORT).show()
     }
 
     private fun setPulse(on: Boolean) {
@@ -627,16 +782,12 @@ class MainActivity : Activity() {
     // ================= 行为 =================
 
     private fun onToggleService() {
-        if (EngineLoop.engineState == EngineLoop.STATE_STOPPED) {
-            if (Build.VERSION.SDK_INT >= 33 &&
-                checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            ) {
-                requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
-            }
-            startForegroundService(Intent(this, AssistService::class.java))
-        } else {
-            startService(Intent(this, AssistService::class.java).setAction(AssistService.ACTION_STOP))
+        if (!AssistService.active && Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
+        AssistService.toggle(this)
     }
 
     private fun openDuolingo() {
@@ -654,9 +805,17 @@ class MainActivity : Activity() {
         override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
         override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
         override fun afterTextChanged(s: Editable?) {
+            if (restoringSettings) return
             onChange(s?.toString().orEmpty())
-            BridgeSettings.save(this@MainActivity)
+            scheduleSettingsSave()
         }
+    }
+
+    private fun scheduleSettingsSave() {
+        if (restoringSettings) return
+        settingsDirty = true
+        ui.removeCallbacks(persistSettings)
+        ui.postDelayed(persistSettings, 250)
     }
 
     private fun saveHostPort() {
@@ -675,17 +834,29 @@ class MainActivity : Activity() {
         }
     }
 
+    private var editedLimits: PonderLimits? = null
+    private val applyPonder = Runnable {
+        editedLimits?.let {
+            editedLimits = null
+            BridgeSettings.ponderLimits = it
+            scheduleSettingsSave()
+            syncFuncPreview()
+        }
+    }
+
     private fun savePonderLimits() {
-        BridgeSettings.ponderLimits = PonderLimits(
+        // Update the label while dragging, commit once the slider settles.
+        // Otherwise each intermediate depth restarts a live prediction.
+        editedLimits = PonderLimits(
             (ponderTimeRow.bar.progress + 1) * PonderLimits.TIME_STEP_MS, ponderDepthRow.bar.progress,
         )
-        BridgeSettings.save(this)
         syncPonderControls()
-        syncFuncPreview()
+        ui.removeCallbacks(applyPonder)
+        ui.postDelayed(applyPonder, 180)
     }
 
     private fun syncPonderControls() {
-        val limits = BridgeSettings.ponderLimits
+        val limits = editedLimits ?: BridgeSettings.ponderLimits
         val visibility = if (BridgeSettings.ponderEnabled) View.VISIBLE else View.GONE
         ponderDepthRow.root.visibility = visibility
         ponderTimeRow.root.visibility = visibility
@@ -708,7 +879,7 @@ class MainActivity : Activity() {
         BridgeSettings.autoPlayDelayMs = 150L + speedRow.bar.progress * 50L
         BridgeSettings.remoteMovetimeMs = ((remoteTimeRow.bar.progress + 1) * 500).toLong()
         BridgeSettings.remoteDepth = remoteDepthRow.bar.progress
-        BridgeSettings.save(this)
+        scheduleSettingsSave()
 
         // Fixed depth makes the time slider meaningless — grey it out instead
         // of explaining it in small print.
@@ -724,16 +895,21 @@ class MainActivity : Activity() {
         syncAdvPreview()
     }
 
+    override fun onStart() {
+        super.onStart()
+        OverlayManager.controlStarted()
+    }
+
+    override fun onStop() {
+        OverlayManager.controlStopped()
+        super.onStop()
+    }
+
     override fun onResume() {
         super.onResume()
-        // Retry banner setup ONLY while the engine service runs: the banner is
-        // owned by the service lifecycle (AssistService creates/releases it).
-        // Unconditional init used to float a stale "ChessPilot" banner over
-        // everything after merely opening (and leaving) this screen.
-        if (EngineLoop.engineState != EngineLoop.STATE_STOPPED) {
-            OverlayManager.init(this)
-        }
+        restoringSettings = true
         BridgeSettings.load(this)
+        overlayBtn.text = if (Settings.canDrawOverlays(this)) "悬浮窗已授权" else "授权悬浮窗"
         autoRow.switch.isChecked = BridgeSettings.autoPlayEnabled
         autoRow.captionTv.setTextColor(if (BridgeSettings.autoPlayEnabled) ChessMath.C_MID else Ui.T3)
         berserkRow.switch.isChecked = BridgeSettings.berserk
@@ -762,11 +938,18 @@ class MainActivity : Activity() {
         depthRow.bar.progress = BridgeSettings.searchDepth.coerceIn(0, 30)
         speedRow.bar.progress = ((BridgeSettings.autoPlayDelayMs - 150) / 50).toInt().coerceIn(0, 27)
         refreshSettings()
-        ui.post(refresh)
+        restoringSettings = false
+        lastSnapshot = null
+        ui.removeCallbacks(refresh)
+        refresh.run()
     }
 
     override fun onPause() {
         ui.removeCallbacks(refresh)
+        ui.removeCallbacks(applyPonder)
+        applyPonder.run()
+        ui.removeCallbacks(persistSettings)
+        persistSettings.run()
         setPulse(false)
         super.onPause()
     }

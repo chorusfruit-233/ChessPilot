@@ -40,11 +40,11 @@ object BridgePublisher {
 
     /** Writer entries — called from the socket reader thread (CommandLoop). */
     fun publishBest(uci: String, fen: String) {
-        bestCmd = BestCmd(uci, fen, System.currentTimeMillis())
+        bestCmd = BestCmd(uci, fen, monotonicMs())
     }
 
     fun publishPonder(uci: String, fen: String) {
-        ponderCmd = PonderCmd(uci, fen, System.currentTimeMillis())
+        ponderCmd = PonderCmd(uci, fen, monotonicMs())
     }
 
     fun clearPonder() {
@@ -75,6 +75,7 @@ object BridgePublisher {
     fun resetPosition() {
         lastAnalyzedFen = null
         lastPublishKey = null
+        boardChangedAt = null
         bestCmd = BestCmd(null, null, 0)
         ponderCmd = PonderCmd(null, null, 0)
         ponderConfirmedFen = null
@@ -97,23 +98,24 @@ object BridgePublisher {
     @Volatile private var pubDup = 0L
     @Volatile private var lastHbAt = 0L
 
-    /**
-     * Last hook-trigger time (any source). The board is considered "hot" (mid
-     * animation/transition, render polling firing) right after a trigger — renderer
-     * pokes (arrow draw, taps) wait for a quiet moment instead, see ArrowPainter.
-     */
-    @Volatile var lastTriggerAt: Long = 0
-        private set
+    /** Duplicate getters and unchanged renders are not board transitions.
+     * Measure the existing animation guard only from a real position change. */
+    @Volatile private var boardChangedAt: Long? = null
+    internal fun monotonicMs() = System.nanoTime() / 1_000_000L
+
+    internal fun remainingPaintDelay(nowMs: Long = monotonicMs()): Long {
+        val changed = boardChangedAt ?: return 0
+        return (250L - (nowMs - changed)).coerceIn(0L, 250L)
+    }
 
     fun noteTrigger(src: String) {
-        lastTriggerAt = System.currentTimeMillis()
         when (src) {
             "ctor" -> trigCtor++
             "render" -> trigRender++
             "fen" -> trigFen++
             "fb" -> trigFallback++
         }
-        val now = System.currentTimeMillis()
+        val now = monotonicMs()
         if (now - lastHbAt > 10_000) {
             lastHbAt = now
             MainHook.log(
@@ -128,31 +130,37 @@ object BridgePublisher {
     // Metadata corrections, including delayed move history, travel in this key.
     private data class PublishKey(
         val fen: String?, val turn: String?, val user: String?, val moves: List<String>,
-        val gameId: String?, val end: GameEnd?, val timers: PvpTimers?,
+        val gameId: String?, val end: GameEnd?, val timers: PvpTimers?, val rendered: Boolean,
     )
     @Volatile private var lastPublishKey: PublishKey? = null
 
     @Synchronized
     fun publishSnapshot(
         fen: String?, userColor: String?, turnColor: String?, moves: List<String>,
-        gameId: String? = null, end: GameEnd? = null, timers: PvpTimers? = null,
+        gameId: String? = null, end: GameEnd? = null, timers: PvpTimers? = null, rendered: Boolean = false,
     ) {
         // FEN construction precedes the game-state constructor. The first FEN
         // therefore often carries the previous history; the completed state must
         // republish its corrected moves even when FEN and both colors are equal.
         // Keep an immutable history copy so later list mutation cannot change the key.
         // (Companion restarts are covered by BridgeClient's reconnect flush.)
-        val key = PublishKey(fen, turnColor, userColor, moves.toList(), gameId, end, timers)
-        if (key == lastPublishKey) {
+        val key = PublishKey(fen, turnColor, userColor, moves, gameId, end, timers, rendered)
+        val previous = lastPublishKey
+        if (key == previous) {
             pubDup++
             return
         }
-        lastPublishKey = key
+        if (previous == null || previous.fen != fen || previous.gameId != gameId || previous.user != userColor) {
+            boardChangedAt = monotonicMs()
+        }
+        lastPublishKey = key.copy(moves = moves.toList())
         lastAnalyzedFen = fen
         try {
-            BridgeClient.sendPosition(fen, userColor, turnColor, moves, gameId, end, timers?.read())
+            BridgeClient.sendPosition(fen, userColor, turnColor, moves, gameId, end, timers?.read(), rendered)
             pubSent++
-            MainHook.log("published: $fen  turn=$turnColor user=$userColor")
+            if (previous == null || previous.fen != fen || previous.end != end) {
+                MainHook.log("published: ply=${moves.size} turn=$turnColor user=$userColor rendered=$rendered")
+            }
         } catch (t: Throwable) {
             MainHook.log("publish failed: $t")
         }

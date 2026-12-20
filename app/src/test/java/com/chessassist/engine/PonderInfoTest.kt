@@ -35,6 +35,15 @@ class PonderInfoTest {
         assertEquals("b8c6", best.ponder)
     }
 
+    @Test fun reportsMetricsFromTheSameIterationAsTheMove() {
+        val best = PonderInfo.parse(
+            "info depth 19 seldepth 23 multipv 1 score cp -7 nodes 1234567 nps 1788123 hashfull 390 time 705 pv b1c3 d7d5", fen,
+        )!!
+        assertEquals(SearchStats(705, 1788123, 1234567), best.stats)
+        assertEquals("深度 19 · 705 ms · 1.7 M 节点/秒", best.stats!!.summary(best.depth))
+        assertEquals(-7, best.scoreCp)
+    }
+
     @Test fun ignoresProgressWithoutAValidMove() {
         assertNull(PonderInfo.parse("info depth 12 currmove g1f3", fen))
         assertNull(PonderInfo.parse("info depth 12 score cp 0 pv (none)", fen))

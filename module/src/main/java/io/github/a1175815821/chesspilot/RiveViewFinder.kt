@@ -1,6 +1,7 @@
 package io.github.a1175815821.chesspilot
 
 import android.view.View
+import java.lang.ref.WeakReference
 import java.lang.reflect.Modifier
 import kotlin.math.abs
 import kotlin.math.max
@@ -15,62 +16,41 @@ import kotlin.math.max
  * time, keep every View found (unwrapping one level for wrapper holders), and pick
  * the best board candidate lazily at tap time when layout bounds are known.
  *
- * Everything is logged (field shapes, candidates, choice) so the LSPosed log doubles
- * as live reverse-engineering when Duolingo renames things again.
+ * Constructor hooks also see unrelated Rive animations. Cache only weak
+ * references, prefer the live controller and inspect layout at point of use.
  */
 object RiveViewFinder {
-    fun clear() {
-        synchronized(ctorLock) { ctorInstances.clear() }
-        BridgeAccess.riveCandidates = emptyList()
-        BridgeAccess.riveView = null
-        lastChoice = "-"
-    }
+    private class Candidate(val path: String, view: View) : WeakReference<View>(view)
+    private class BoardViews(controller: Any, val items: List<Candidate>) : WeakReference<Any>(controller)
 
     private const val MAX_CTOR_INSTANCES = 16
+    private val constructors = mutableListOf<Candidate>()
+    @Volatile private var board: BoardViews? = null
 
-    /** Rive views seen via constructor hooks (kept-name classes, R8-proof). */
-    private val ctorInstances = mutableListOf<Pair<String, View>>()
-    private val ctorLock = Any()
-
-    /** Called from a hooked Rive view constructor (runs on constructing thread). */
-    fun noteCtorInstance(tag: String, view: View) {
-        synchronized(ctorLock) {
-            if (ctorInstances.none { it.second === view }) {
-                ctorInstances.add(tag to view)
-                // Bound the cache: Duolingo builds a fresh Rive view per
-                // lesson/screen, and holding every instance (and through it its
-                // Activity) leaks memory over a long session.
-                while (ctorInstances.size > MAX_CTOR_INSTANCES) {
-                    ctorInstances.removeAt(0)
-                }
-            }
-        }
-        MainHook.log("riveView ctor: $tag ${view.javaClass.name}")
+    fun clear() {
+        synchronized(constructors) { constructors.clear() }
+        board = null
     }
 
-    /** Called from the board-controller constructor hook. */
+    /** Multiple constructors can run for the same View. */
+    fun noteCtorInstance(tag: String, view: View) = synchronized(constructors) {
+        constructors.removeAll { it.get() == null }
+        if (constructors.none { it.get() === view }) {
+            if (constructors.size == MAX_CTOR_INSTANCES) constructors.removeAt(0)
+            constructors.add(Candidate(tag, view))
+        }
+    }
+
     fun onControllerCreated(controller: Any) {
-        try {
-            val clz = controller.javaClass
-            val shape = clz.declaredFields.joinToString { "${it.name}:${it.type.name}" }
-            MainHook.log("board fields: $shape")
-            val found = scan(controller)
-            if (found.isEmpty()) {
-                MainHook.log("riveView scan: no View inside ${clz.name}")
-                return
-            }
-            BridgeAccess.riveCandidates = found
-            BridgeAccess.riveView = bestRiveView()
-            for ((path, v) in found) {
-                MainHook.log("riveView candidate: $path ${v.javaClass.name} ${v.width}x${v.height}")
-            }
-            MainHook.log("riveView chosen: ${BridgeAccess.riveView?.javaClass?.name}")
+        val items = try {
+            scan(controller).map { (path, view) -> Candidate(path, view) }
         } catch (t: Throwable) {
             MainHook.log("riveView scan failed: $t")
+            emptyList()
         }
+        if (controller === BridgeAccess.boardController) board = BoardViews(controller, items)
     }
 
-    /** Lazy retry when a tap/overlay needs the view but none was captured yet. */
     fun ensure(): View? {
         bestRiveView()?.let { return it }
         val controller = BridgeAccess.boardController ?: return null
@@ -79,7 +59,7 @@ object RiveViewFinder {
     }
 
     /** All discovered Views with their field paths. */
-    fun scan(controller: Any): List<Pair<String, View>> {
+    private fun scan(controller: Any): List<Pair<String, View>> {
         val out = mutableListOf<Pair<String, View>>()
         val clz = controller.javaClass
         for (f in clz.declaredFields) {
@@ -91,7 +71,7 @@ object RiveViewFinder {
             } catch (_: Throwable) {
                 continue
             } ?: continue
-            collect(out, f.name, v, depth = 0, seen = mutableSetOf())
+            collect(out, f.name, v)
         }
         return out
     }
@@ -100,14 +80,11 @@ object RiveViewFinder {
         out: MutableList<Pair<String, View>>,
         path: String,
         v: Any,
-        depth: Int,
-        seen: MutableSet<Any>,
     ) {
         if (v is View) {
             out.add(path to v)
             return
         }
-        if (depth >= 1 || !seen.add(v)) return
         val c = v.javaClass
         if (c.name.startsWith("java.") || c.name.startsWith("kotlin.") ||
             c.name.startsWith("android.") || c.isEnum || c.isInterface
@@ -130,37 +107,27 @@ object RiveViewFinder {
         }
     }
 
-    /**
-     * Best board guess among candidates. Prefers Rive/board/chess-named, laid-out,
-     * square views. Views are 0x0 before first layout — at tap time layout is done,
-     * so size is a reliable signal then (and ignored when unknown).
-     */
-    /** Human-readable summary of the last pick (for tap diagnostics). */
-    @Volatile var lastChoice: String = "-"
-        private set
-
     fun bestRiveView(): View? {
-        val cands = synchronized(ctorLock) { ctorInstances.toList() } + BridgeAccess.riveCandidates
-        if (cands.isEmpty()) return BridgeAccess.riveView
-        data class Scored(val path: String, val v: View, val s: Double)
-        val ranked = cands.map { (path, v) -> Scored(path, v, score(path, v)) }
-            .sortedBy { it.s }
-        val top = ranked.take(4).joinToString(" | ") {
-            "${it.path}:${it.v.javaClass.name.substringAfterLast('.')}:${it.v.width}x${it.v.height}" +
-                ":shown=${it.v.isShown}:vis=${it.v.visibility}"
-        }
-        val win = ranked.firstOrNull()
-        if (win != null) {
-            BridgeAccess.riveView = win.v
-            // Log only when the pick (or its shape) changes: the old unconditional
-            // log spammed the LSPosed log on every overlay repaint / tap.
-            if (top != lastChoice) {
-                lastChoice = top
-                MainHook.log("riveView pick: ${win.path} ${win.v.javaClass.name} " +
-                    "${win.v.width}x${win.v.height} [alt: $top]")
+        val controller = BridgeAccess.boardController ?: return null
+        val bound = board?.takeIf { it.get() === controller }
+        var best: View? = null
+        var bestScore = Double.POSITIVE_INFINITY
+
+        fun consider(item: Candidate, bonus: Double) {
+            val v = item.get() ?: return
+            if (!v.isAttachedToWindow || !v.isShown || v.width <= 0 || v.height <= 0) return
+            val score = score(item.path, v) - bonus
+            if (score < bestScore) {
+                bestScore = score
+                best = v
             }
         }
-        return win?.v
+
+        // Prefer a board-owned Rive view even if a larger animation is visible.
+        bound?.items?.forEach { consider(it, 65.0) }
+        val others = synchronized(constructors) { constructors.toList() }
+        for (item in others) consider(item, 0.0)
+        return best
     }
 
     private fun score(path: String, v: View): Double {
@@ -175,19 +142,10 @@ object RiveViewFinder {
         if ("overlay" in n || "banner" in n || "toolbar" in n || "button" in n ||
             "avatar" in n || "mascot" in n || "reward" in n || "celebrat" in n
         ) s += 500.0
-        if (!v.isShown) s += 20000.0 // detached or hidden: taps go nowhere visible
-        val w = v.width
-        val h = v.height
-        if (w <= 0 || h <= 0) {
-            // Not laid out: coordinates are degenerate. Only usable if NOTHING
-            // laid out exists (this bug silently disabled autoplay: a 0x0 wrapper
-            // kept winning ties against the real laid-out board).
-            s += 50000.0
-        } else {
-            s += abs(w - h).toDouble() / max(w, h) * 20.0 // board is square
-            s += max(0.0, (200 - max(w, h)).toDouble() / 200.0 * 30.0) // not tiny
-            s -= max(w, h).coerceAtMost(2000).toDouble() / 2000.0 * 40.0 // board is big
-        }
+        val size = max(v.width, v.height).toDouble()
+        s += abs(v.width - v.height) / size * 20.0
+        s += max(0.0, (200.0 - size) / 200.0 * 30.0)
+        s -= size.coerceAtMost(2000.0) / 2000.0 * 40.0
         return s
     }
 }

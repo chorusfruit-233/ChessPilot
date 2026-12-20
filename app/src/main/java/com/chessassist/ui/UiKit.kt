@@ -36,7 +36,7 @@ object Ui {
     val LINE_STRONG = Color.parseColor("#26FFFFFF")
     val T1 = Color.parseColor("#F2F5F9")
     val T2 = Color.parseColor("#A6B0BE")
-    val T3 = Color.parseColor("#6B7686")
+    val T3 = Color.parseColor("#909FB3")
     val TRACK = Color.parseColor("#2A3342")
 
     // ---- 品牌 ----
@@ -108,7 +108,7 @@ object Ui {
     fun secondaryButton(ctx: Context): Button = Button(ctx).apply {
         textSize = 14f
         setTextColor(T1)
-        minHeight = dp(ctx, 44f)
+        minHeight = dp(ctx, 48f)
         background = rippleOf(
             round(ELEVATED, dp(ctx, 12f).toFloat(), dp(ctx, 1f), LINE_STRONG),
             0x22FFFFFF
@@ -444,7 +444,9 @@ object Ui {
         private val rect = android.graphics.RectF()
 
         fun set(f: Float?, color: Int) {
-            fraction = (f ?: 0f).coerceIn(0f, 1f)
+            val next = (f ?: 0f).coerceIn(0f, 1f)
+            if (next == fraction && barColor == color) return
+            fraction = next
             barColor = color
             barPaint.color = color
             invalidate()

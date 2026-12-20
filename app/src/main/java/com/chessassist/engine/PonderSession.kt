@@ -11,6 +11,8 @@ internal class PonderSession(
     history: List<String>,
     val limits: PonderLimits = PonderLimits(),
     private val startedAtNanos: Long = System.nanoTime(),
+    val engine: EngineClient? = null,
+    private val expectedFen: String? = null,
 ) {
     @Volatile private var history = history.toList()
     val stopFlag = AtomicBoolean(false)
@@ -19,6 +21,50 @@ internal class PonderSession(
     @Volatile var result: BestMove? = null
         private set
     private var completed: BestMove? = null
+    private var checkedContinuation = false
+    @Volatile var continuation: BestMove? = null
+        private set
+
+    /** Only spend the existing draw-check budget once, after the full
+     * prediction budget has been met and while it is still their turn. */
+    @Synchronized fun beginContinuation(): BestMove? {
+        if (checkedContinuation || stopFlag.get()) return null
+        val best = readyResult() ?: return null
+        checkedContinuation = true
+        return best
+    }
+
+    @Synchronized fun rememberContinuation(alternative: BestMove) {
+        if (!stopFlag.get()) continuation = alternative
+    }
+
+    /** Only the reader owns the stream. Wake the board worker on a new
+     * principal variation (rate-limited) and always on reader completion,
+     * including EOF, cancellation and errors. */
+    fun start(changes: WorkerSignal, search: ((BestMove) -> Unit) -> BestMove?): Thread {
+        check(thread == null)
+        val task = Thread({
+            var previous: Long? = null
+            try {
+                val best = search { iteration ->
+                    update(iteration)
+                    val now = System.nanoTime()
+                    val last = previous
+                    if (!stopFlag.get() && (last == null || now - last >= PROGRESS_NS)) {
+                        previous = now
+                        changes.signal()
+                    }
+                }
+                if (best != null) complete(best)
+            } finally {
+                thread = null
+                changes.signal()
+            }
+        }, "ponder").apply { isDaemon = true }
+        thread = task
+        task.start()
+        return task
+    }
 
     @Synchronized fun update(best: BestMove) {
         if (!stopFlag.get()) result = best
@@ -49,12 +95,27 @@ internal class PonderSession(
             limits.depth == 0 && elapsed < limits.movetimeMs
     }
 
+    /** Progress is signalled by the reader. A single deadline covers a hung
+     * reader or an early final result that still has time left on its gate. */
+    @Synchronized fun nextUpdateMs(now: Long = System.nanoTime()): Long? {
+        if (stopFlag.get()) return null
+        val elapsed = elapsedMs(now)
+        if (thread?.isAlive == true) {
+            val deadline = if (limits.depth > 0) SEARCH_TIMEOUT_MS else limits.movetimeMs + RESULT_GRACE_MS
+            return (deadline - elapsed).coerceAtLeast(1L)
+        }
+        return (limits.movetimeMs - elapsed).takeIf {
+            it > 0 && limits.depth == 0 && completed != null && completed?.uci != "(none)"
+        }
+    }
+
     private fun elapsedMs(now: Long) = TimeUnit.NANOSECONDS.toMillis(now - startedAtNanos)
 
     @Synchronized fun cancel() {
         cancelled = true
         stopFlag.set(true)
         completed = null
+        continuation = null
         result = null
     }
 
@@ -66,6 +127,8 @@ internal class PonderSession(
         if (!cancelled && this.fen == fen && moves.size > history.size &&
             history.indices.all { moves[it].equals(history[it], ignoreCase = true) }) {
             history = moves.toList()
+            checkedContinuation = false
+            continuation = null
         }
     }
 
@@ -74,7 +137,8 @@ internal class PonderSession(
 
     @Synchronized fun matches(fen: String, moves: List<String>): Boolean {
         if (cancelled) return false
-        val target = result?.positionFen
+        val target = result?.positionFen ?: expectedFen
+        if (expectedFen != null && !samePosition(expectedFen, fen)) return false
         val targetMatches = target != null && samePosition(target, fen)
         if (target != null && !targetMatches) return false
         // When a lesson omits move history, the engine's exact target position
@@ -93,29 +157,25 @@ internal class PonderSession(
 
     companion object {
         const val SEARCH_TIMEOUT_MS = 180_000L
+        private const val PROGRESS_NS = 150_000_000L
         private const val RESULT_GRACE_MS = 10_000L
 
-        /** Stockfish omits en-passant targets that no adjacent pawn can use. */
+        /** FEN writers disagree on whether to include a double-push target.
+         * Stockfish drops it if every capturing pawn is pinned, too. Only that
+         * field may differ and no legal capture can be lost in normalization. */
         internal fun samePosition(a: String, b: String): Boolean {
-            fun key(fen: String): List<String>? {
-                val parts = fen.trim().split(Regex("\\s+")).toMutableList()
-                if (parts.size != 6) return null
-                val rows = parts[0].split('/')
-                if (rows.size != 8) return null
-                val ep = parts[3]
-                if (ep.matches(Regex("[a-h][36]"))) {
-                    val file = ep[0] - 'a'
-                    val sourceRank = (ep[1] - '0') + if (parts[1] == "w") -1 else 1
-                    val row = rows[8 - sourceRank].flatMap { ch ->
-                        if (ch in '1'..'8') List(ch - '0') { '.' } else listOf(ch)
-                    }
-                    val pawn = if (parts[1] == "w") 'P' else 'p'
-                    if (row.getOrNull(file - 1) != pawn && row.getOrNull(file + 1) != pawn) parts[3] = "-"
-                }
-                return parts
+            if (a == b) return a.count { it == ' ' } == 5 && a.count { it == '/' } == 7
+            val left = a.split(' ')
+            val right = b.split(' ')
+            if (left.size != 6 || right.size != 6 ||
+                left.indices.any { it != 3 && left[it] != right[it] }) return false
+            val withTarget = when {
+                left[3] == "-" -> b
+                right[3] == "-" -> a
+                else -> return false
             }
-            val first = key(a) ?: return false
-            return first == key(b)
+            val board = PositionRules.load(withTarget) ?: return false
+            return board.enPassantTarget == com.github.bhlangonijr.chesslib.Square.NONE
         }
     }
 }

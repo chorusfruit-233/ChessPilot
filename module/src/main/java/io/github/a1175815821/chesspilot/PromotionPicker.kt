@@ -66,7 +66,12 @@ internal class PromotionPicker(
         val rank = uci[3] - '0'
         val piece = pieceValues.getValue(uci[4])
         choose.invoke(controller, if (flipped) 9 - rank else rank, displayColumn(uci, flipped), piece)
-        reset.invoke(controller)
-        finishMenu(piece)
+        // Once the controller accepts the choice the live FEN can already
+        // advance. A failed input reset must not strand the old popup.
+        try {
+            reset.invoke(controller)
+        } finally {
+            finishMenu(piece)
+        }
     }
 }

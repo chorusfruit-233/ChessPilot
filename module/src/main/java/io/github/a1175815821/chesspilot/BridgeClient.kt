@@ -1,8 +1,6 @@
 package io.github.a1175815821.chesspilot
 
 import org.json.JSONObject
-import java.io.BufferedReader
-import java.io.InputStreamReader
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -42,30 +40,32 @@ object BridgeClient {
     private var sender: Thread? = null
     @Volatile private var activeSocket: Socket? = null
 
-    /**
-     * The whole write holds [sendLock], and every close path takes the same lock first:
-     * closing a socket mid-write (or racing two writers on fd teardown) segfaults ART's
-     * socketWrite0 instead of throwing IOException — an uncatchable host-process kill.
-     * Only the sender thread and the connect loop touch this — never a host caller.
-     */
-    private val sendLock = Any()
+    // On some ART versions close() racing socketWrite0 can kill the host.
+    // Shut the socket down to wake a blocked writer, then let the reader
+    // close its descriptor only after the writer has left this lock.
+    private val writeLock = Any()
+    private val reconnect = Object()
+    @Volatile private var keyProvider: (() -> ByteArray?)? = null
+    private data class Frame(val target: OutputStream, val data: JSONObject)
     @Volatile private var out: OutputStream? = null
 
     /** Socket writes are serialized here; offer() from any thread never blocks. */
-    private val queue = LinkedBlockingQueue<JSONObject>(MAX_QUEUE)
+    private val queue = LinkedBlockingQueue<Frame>(MAX_QUEUE)
 
     @Volatile private var lastSnapshot: JSONObject? = null
     private var adapterStatus: JSONObject? = null
     private val snapshotLock = Any()
 
+    private fun Socket.wakeIo() {
+        try { shutdownInput() } catch (_: Exception) { }
+        try { shutdownOutput() } catch (_: Exception) { }
+    }
+
     /** Fully retire this generation's socket readers/writers before allowing reload. */
     fun stopForReload(): Boolean {
         running.set(false)
-        val socket = activeSocket
-        // shutdown wakes blocking I/O without closing a file descriptor mid-write.
-        try { socket?.shutdownInput() } catch (_: Exception) { }
-        try { socket?.shutdownOutput() } catch (_: Exception) { }
-        if (out == null) try { socket?.close() } catch (_: Exception) { }
+        activeSocket?.wakeIo()
+        synchronized(reconnect) { reconnect.notifyAll() }
         sender?.interrupt()
         worker?.interrupt()
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(4)
@@ -80,6 +80,7 @@ object BridgeClient {
             worker = null
             activeSocket = null
             out = null
+            keyProvider = null
             lastSnapshot = null
             adapterStatus = null
             queue.clear()
@@ -87,7 +88,8 @@ object BridgeClient {
         return stopped
     }
 
-    fun ensureStarted() {
+    fun ensureStarted(key: (() -> ByteArray?)? = null) {
+        if (key != null) keyProvider = key
         if (!running.compareAndSet(false, true)) return
         sender = Thread(::sendLoop, "duo-chess-bridge-send").apply {
             isDaemon = true
@@ -101,7 +103,7 @@ object BridgeClient {
 
     fun sendPosition(
         fen: String?, userColor: String?, turnColor: String?, moves: List<String>,
-        gameId: String?, end: GameEnd?, clocks: MatchClocks?,
+        gameId: String?, end: GameEnd?, clocks: MatchClocks?, rendered: Boolean,
     ) {
         val obj = JSONObject().apply {
             put("t", "position")
@@ -110,6 +112,7 @@ object BridgeClient {
             put("turn", turnColor ?: "")
             put("moves", moves.joinToString(" "))
             put("game", gameId)
+            if (rendered) put("rendered", true)
             put("end", end?.reason)
             put("outcome", end?.outcome)
             if (clocks != null) {
@@ -119,8 +122,10 @@ object BridgeClient {
             }
         }
         synchronized(snapshotLock) {
+            val changedBoard = lastSnapshot?.optString("fen") != fen
             lastSnapshot = obj
             enqueue(obj)
+            if (changedBoard && out == null) synchronized(reconnect) { reconnect.notify() }
         }
     }
 
@@ -142,19 +147,21 @@ object BridgeClient {
      * "promotion" (ask the user to promote to the piece in the UCI suffix),
      * "stuck" (taps didn't land — ask user to play the move).
      */
-    fun sendHelp(code: String, uci: String) {
+    fun sendHelp(code: String, uci: String, gameId: String?, fen: String) {
         enqueue(JSONObject().apply {
             put("t", "help")
             put("code", code)
             put("move", uci)
+            put("game", gameId)
+            put("fen", fen)
         })
         MainHook.log("asked companion for manual help: $code $uci")
     }
 
     /** Enqueue only; never touches the socket, never blocks the caller. */
     private fun enqueue(obj: JSONObject) {
-        if (out == null) return // not connected: caller state (lastSnapshot) survives
-        while (!queue.offer(obj)) {
+        val frame = Frame(out ?: return, obj)
+        while (!queue.offer(frame)) {
             queue.poll()
             if (out == null) return
         }
@@ -163,76 +170,72 @@ object BridgeClient {
     /** The ONLY thread that performs socket writes. */
     private fun sendLoop() {
         while (running.get()) {
-            val obj = try {
-                queue.poll(200, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-                continue
-            } ?: continue
-            val bytes = try {
-                (obj.toString() + "\n").toByteArray(Charsets.UTF_8)
-            } catch (_: Throwable) {
-                continue
-            }
-            var dead: OutputStream? = null
-            synchronized(sendLock) {
-                val o = out ?: return@synchronized
+            val frame = try { queue.take() } catch (_: InterruptedException) { return }
+            if (frame.target !== out) continue
+            val bytes = (frame.data.toString() + "\n").toByteArray(Charsets.UTF_8)
+            synchronized(writeLock) {
+                if (frame.target !== out) return@synchronized
                 try {
-                    o.write(bytes)
-                    o.flush()
-                } catch (_: Throwable) {
-                    if (out === o) {
-                        out = null
-                        dead = o
-                    }
+                    frame.target.write(bytes)
+                    frame.target.flush()
+                } catch (_: Exception) {
+                    activeSocket?.wakeIo()
                 }
-            }
-            // Close outside the lock (close itself never races a write now).
-            if (dead != null) {
-                try { dead.close() } catch (_: Throwable) {}
             }
         }
     }
 
     private fun connectLoop() {
-        var backoff = 1000L
+        var backoff = 750L
+        var lastFailure = 0L
+        var knownKey: ByteArray? = null
         while (running.get()) {
-            var sock: Socket? = null
+            var socket: Socket? = null
             try {
-                sock = Socket()
-                activeSocket = sock
-                sock.tcpNoDelay = true
-                sock.connect(InetSocketAddress("127.0.0.1", PORT), 3000)
+                socket = Socket()
+                activeSocket = socket
+                if (!running.get()) return
+                socket.tcpNoDelay = true
+                socket.connect(InetSocketAddress("127.0.0.1", PORT), 2500)
+                socket.soTimeout = 4000
+                val input = LineReader(socket.getInputStream())
+                val output = socket.getOutputStream()
+                val key = try { keyProvider?.invoke() } catch (_: Exception) { null }
+                // A transient binder failure must not downgrade a paired session.
+                if (key != null) knownKey = key
+                BridgeHandshake.connect(input, output, knownKey)
+                socket.soTimeout = 0
+                if (!running.get()) return
                 MainHook.log("bridge connected to companion")
-                val o = sock.getOutputStream()
                 synchronized(snapshotLock) {
-                    synchronized(sendLock) { out = o }
-                    // Reconnect flush and live snapshots must stay in order.
+                    out = output
                     adapterStatus?.let { enqueue(it) }
                     lastSnapshot?.let { enqueue(it) }
                 }
-                backoff = 1000L
-                readLoop(sock)
-            } catch (t: Throwable) {
-                // Companion not started yet (or restarting) — normal before the user
-                // taps "启动引擎服务". Throttled to one line per backoff step.
-                MainHook.log("bridge waiting for companion (${t.message?.take(60)})")
+                backoff = 750L
+                lastFailure = 0
+                readLoop(input)
+            } catch (e: Exception) {
+                val now = System.nanoTime()
+                if (running.get() && (lastFailure == 0L || now - lastFailure >= 60_000_000_000L)) {
+                    MainHook.log("bridge waiting for companion (${e.javaClass.simpleName})")
+                    lastFailure = now
+                }
             } finally {
-                // Take sendLock so no sender write() is inside the fd while we tear down.
-                val dead: OutputStream?
-                synchronized(sendLock) {
-                    dead = out
-                    out = null
-                }
-                try { sock?.close() } catch (_: Throwable) {}
-                if (dead != null) {
-                    try { dead.close() } catch (_: Throwable) {}
-                }
+                val wasConnected = out != null
+                out = null
+                // A delayed destination tap must not run after the service
+                // has been stopped or the companion connection has died.
+                if (wasConnected && HookRuntime.active) CommandLoop.cancelPendingMove()
+                socket?.wakeIo()
+                synchronized(writeLock) { try { socket?.close() } catch (_: Exception) {} }
                 queue.clear()
                 activeSocket = null
             }
             if (!running.get()) return
             try {
-                Thread.sleep(backoff)
+                // A new game should not wait out an old connection backoff.
+                synchronized(reconnect) { if (running.get()) reconnect.wait(backoff) }
             } catch (_: InterruptedException) {
                 return
             }
@@ -240,18 +243,14 @@ object BridgeClient {
         }
     }
 
-    private fun readLoop(sock: Socket) {
-        val reader = BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8))
+    private fun readLoop(reader: LineReader) {
         while (running.get()) {
-            val line = try {
-                reader.readLine()
-            } catch (_: Throwable) {
-                break
-            } ?: break // EOF: companion restarted; reconnect.
+            val line = reader.readLine() ?: break
+            if (!running.get()) return
             try {
                 val cmd = cmdFromJson(line) ?: continue
                 CommandLoop.handleCommand(cmd)
-            } catch (t: Throwable) {
+            } catch (t: Exception) {
                 MainHook.log("command handling: $t")
             }
         }

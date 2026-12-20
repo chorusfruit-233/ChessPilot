@@ -63,6 +63,9 @@ def check_elf(data):
         variant = sections[name]
         assert variant[3] >= init[3] + init[5] or variant[3] + variant[5] <= init[3]
     assert b"info string ChessPilot CPU " in data
+    # Stockfish's compiler command reflects its own Is64Bit compile-time
+    # switch. ELF64 alone does not guarantee 64-bit bitboard arithmetic.
+    assert b"64bit\0" in data and b"32bit\0" not in data, "Build all SF variants with IS_64BIT"
 
 
 def main():
@@ -103,10 +106,12 @@ def main():
     if args.nnue:
         net = args.nnue.read_bytes()
         digest = hashlib.sha256(net).hexdigest()
-        assert len(net) == 98511183 and digest.startswith("1a298aa575a0"), "Unexpected SF19 network"
+        assert len(net) == 98511183 and digest == (
+            "1a298aa575a085434d29027978dc36867fe9c5bcea9376654b7a8eba1e52dfc2"
+        ), "Unexpected SF19 network"
         assert engine.count(net) == 1, "Network must be embedded exactly once"
     print(json.dumps({"apk": str(args.apk), "api": 102, "entry_count": 1,
-                      "defined_classes": len(classes), "cpu_paths": ["armv8", "armv8-dotprod"],
+                      "defined_classes": len(classes), "stockfish_bits": 64, "cpu_paths": ["armv8", "armv8-dotprod"],
                       "embedded_nnue_copies": 1 if args.nnue else "not checked"}, indent=2))
 
 

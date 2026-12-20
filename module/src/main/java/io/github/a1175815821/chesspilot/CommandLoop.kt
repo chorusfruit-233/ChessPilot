@@ -73,6 +73,10 @@ object CommandLoop {
                     }
                 }
                 "clear" -> if (game == null || game == bridge.gameId) painterInst?.clear()
+                "cancelplay" -> {
+                    val fen = cmd["fen"] ?: return
+                    bridge.onPlayableBoard(game, fen) { playerInst?.cancelPending() }
+                }
                 "game_end" -> {
                     val fen = cmd["fen"] ?: return
                     val reason = cmd["end"] ?: return

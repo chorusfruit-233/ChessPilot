@@ -58,15 +58,20 @@ class MainHook : XposedModule() {
         if (!initialized.compareAndSet(false, true)) return
         BridgeAccess.context = context.applicationContext ?: context
         targetLoader = loader
-        BridgeClient.ensureStarted()
+        BridgeClient.ensureStarted {
+            // Resolve lazily on the socket thread. The companion can start later
+            // than the host, including after a framework hot reload.
+            if (frameworkProperties and io.github.libxposed.api.XposedInterface.PROP_CAP_REMOTE == 0L) null
+            else BridgeHandshake.decode(getRemotePreferences(BridgeHandshake.PREFS).getString(BridgeHandshake.KEY, null))
+        }
         val version = try {
             @Suppress("DEPRECATION")
             context.packageManager.getPackageInfo(TARGET, 0).versionName ?: "版本未知"
         } catch (_: Exception) { "版本未知" }
         BridgeClient.sendAdapterStatus("多邻国 $version · 正在识别棋盘接口")
         try {
-            val table = Remap.forApk(context.applicationInfo.sourceDir, moduleApplicationInfo.nativeLibraryDir)
-            table.verify(loader)
+            val cache = try { context.codeCacheDir } catch (_: RuntimeException) { null }
+            val table = Remap.forApk(context.applicationInfo.sourceDir, moduleApplicationInfo.nativeLibraryDir, loader, cache)
             val kingState = table.method(loader, "kingState")
             val kingColor = table.field(loader, "kingColor")
             val specialState = table.field(loader, "kingSpecialState")
@@ -91,7 +96,7 @@ class MainHook : XposedModule() {
             painter = arrowPainter
             val controller = table.resolveClass(loader, "boardController")?.name
             log("mapped Duolingo $version: controller=$controller setup=${table.methodName("setupBoard")}")
-            BridgeClient.sendAdapterStatus("多邻国 $version · 棋盘接口已匹配")
+            BridgeClient.sendAdapterStatus("多邻国 $version · 棋盘接口已匹配（${table.origin}）")
         } catch (t: Throwable) {
             log("Duolingo $version adaptation failed: $t")
             val reason = t.message?.take(140) ?: t.javaClass.simpleName

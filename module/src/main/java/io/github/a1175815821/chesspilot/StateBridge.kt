@@ -1,5 +1,6 @@
 package io.github.a1175815821.chesspilot
 
+import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.WeakHashMap
 
@@ -20,6 +21,7 @@ class StateBridge(
     private data class Board(
         val id: String = UUID.randomUUID().toString(), val fen: String? = null,
         val user: String? = null, val orientation: String? = null, val end: GameEnd? = null,
+        val rendered: Boolean = false,
     ) {
         fun isPlayable(game: String?, position: String) = id == game && fen == position && end == null
     }
@@ -29,12 +31,20 @@ class StateBridge(
     val lastFen: String? get() = board.fen
     val gameId: String get() = board.id
     val lastUserColor: String? get() = board.user
-    private var controller: Any? = null
+    private var ownerRef: WeakReference<Any>? = null
+    private var controller: Any?
+        get() = ownerRef?.get()
+        set(value) { ownerRef = value?.let { WeakReference(it) } }
     private var setup: Any? = null
     private var constructedState: ConstructedState? = null
     private var miniMatchId: String? = null
     private var lastMateCheckedFen: String? = null
     private var lastRenderedState: Any? = null
+    private val historyReader = MoveHistoryReader(moveGetter)
+    @Volatile private var sawLiveBoard = false
+
+    /** Some view models retain a review or an earlier board after a move. */
+    internal fun needsFallback(): Boolean = !sawLiveBoard && board.end == null
     private val retiredControllers = WeakHashMap<Any, Unit>()
     private val timers = WeakHashMap<Any, PvpTimers>()
     private val playerColors = WeakHashMap<Any, String>()
@@ -66,6 +76,9 @@ class StateBridge(
             lastTurnColor = null
             lastMoves = emptyList()
             lastRenderProcessAt = 0
+            lastRenderedState = null
+            sawLiveBoard = false
+            historyReader.clear()
             BridgeAccess.lastState = null
             BridgeAccess.boardColor = null
             BridgeAccess.boardController = owner
@@ -114,9 +127,12 @@ class StateBridge(
         }
     }
 
-    private fun updatePosition(fen: String?, user: String?, orientation: String?) {
+    private fun updatePosition(fen: String?, user: String?, orientation: String?, rendered: Boolean = false) {
         val changedColor = board.user != user
-        board = board.copy(fen = fen, user = user, orientation = orientation)
+        board = board.copy(
+            fen = fen, user = user, orientation = orientation,
+            rendered = rendered || (fen == board.fen && board.rendered),
+        )
         BridgeAccess.boardColor = orientation ?: user
         if (changedColor) {
             CommandLoop.cancelPendingMove()
@@ -154,7 +170,7 @@ class StateBridge(
 
     private fun publishSnapshot() {
         BridgePublisher.publishSnapshot(
-            board.fen, lastUserColor, lastTurnColor, lastMoves, board.id, board.end, timers[controller],
+            board.fen, lastUserColor, lastTurnColor, lastMoves, board.id, board.end, timers[controller], board.rendered,
         )
     }
 
@@ -171,9 +187,12 @@ class StateBridge(
             val user = controller?.let(playerColors::get) ?: orientation ?: board.user
             val turn = extractColor(state, "e")   // e = turnColor
             val moves = extractMoves(state)       // f = List<Move>
-            if (src == "render") setup = stateSetup
+            if (src == "render") {
+                setup = stateSetup
+                sawLiveBoard = true
+            }
             BridgeAccess.lastState = state
-            updatePosition(fen, user, orientation)
+            updatePosition(fen, user, orientation, rendered = src == "render")
             lastTurnColor = turn
             lastMoves = moves
             lastUpdateAt = System.currentTimeMillis()
@@ -186,9 +205,10 @@ class StateBridge(
 
     private fun checkmate(state: Any, fen: String, user: String?): GameEnd? {
         if (fen == lastMateCheckedFen) return null
-        lastMateCheckedFen = fen
         val loser = try {
-            checkmatedKing(state)?.let(::colorSymbol)
+            val king = checkmatedKing(state)
+            lastMateCheckedFen = fen
+            king?.let(::colorSymbol)
         } catch (e: Exception) {
             MainHook.log("king state unavailable: $e")
             null
@@ -241,8 +261,9 @@ class StateBridge(
         BridgePublisher.noteTrigger("fen")
         try {
             val fen = extractFenFrom(fenObj) ?: return@synchronized
+            if (fen == board.fen) return@synchronized
             val turn = fen.split(" ").getOrNull(1)?.lowercase()
-            board = board.copy(fen = fen)
+            board = board.copy(fen = fen, rendered = false)
             lastTurnColor = turn
             lastUpdateAt = System.currentTimeMillis()
             publishSnapshot()
@@ -282,8 +303,11 @@ class StateBridge(
         // Render polling can fire dozens of times per second on the UI thread, each
         // doing full reflection extraction. Throttle the heavy part: states change
         // far slower than frames (ctor path is unthrottled and covers new states).
-        val now = System.currentTimeMillis()
-        if (state === lastRenderedState && now - lastRenderProcessAt < 200) return@synchronized true
+        val now = System.nanoTime()
+        // A constructor can have reported a tentative FEN after this very
+        // state was rendered. The next live getter must undo it immediately.
+        if (board.rendered && state === lastRenderedState && BridgeAccess.lastState === state &&
+            now - lastRenderProcessAt < 200_000_000L) return@synchronized true
         lastRenderedState = state
         lastRenderProcessAt = now
         onGameState(state, "render") // re-publish: rendered state is authoritative for the UI
@@ -312,10 +336,10 @@ class StateBridge(
     }
 
     /** Called by ViewModelFallback when a FEN-shaped string is mined from kept-name classes. */
-    fun acceptExternalFen(fen: String) = synchronized(lock) {
-        if (board.end != null || fen == lastFen) return@synchronized
+    fun acceptExternalFen(fen: String, game: String = gameId) = synchronized(lock) {
+        if (game != gameId || !needsFallback() || fen == lastFen) return@synchronized
         BridgePublisher.noteTrigger("fb")
-        board = board.copy(fen = fen)
+        board = board.copy(fen = fen, rendered = false)
         lastTurnColor = fen.split(" ").getOrNull(1)?.lowercase()
         lastUpdateAt = System.currentTimeMillis()
         publishSnapshot()
@@ -352,9 +376,11 @@ class StateBridge(
         } catch (_: Throwable) { emptyList() }
     }
 
-    private fun moveUcis(moves: List<*>): List<String> = moves.mapNotNull { move ->
-        if (move == null) return@mapNotNull null
-        try { Reflect.callMethod(move, moveGetter) as? String } catch (_: Throwable) { null }
+    private fun moveUcis(moves: List<*>): List<String> = try {
+        historyReader.read(moves)
+    } catch (_: Exception) {
+        // Keep publishing the FEN when a host move class changes shape.
+        emptyList()
     }
 
     private fun bool(obj: Any, field: String): Boolean = try {

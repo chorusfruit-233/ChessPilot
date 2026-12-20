@@ -48,6 +48,17 @@ class PonderIntegrationTests(unittest.TestCase):
         self.assertTrue(ready.wait(10), "no prepared reply before the opponent moved")
         return updates
 
+    def test_engine_exit_before_shutdown_closes_both_pipes_and_can_restart(self):
+        proc = self.engine.proc
+        proc.kill()
+        proc.wait(timeout=5)
+        self.engine.stop()
+        self.assertTrue(proc.stdin.closed and proc.stdout.closed)
+        self.assertFalse(self.engine.reader.is_alive())
+        self.engine.stop()
+        self.engine.start()
+        self.assertEqual("result", self.engine.analyse(7, SOURCE, depth=5)["t"])
+
     def test_draw_alternatives_restrict_the_search_even_with_a_depth_default(self):
         self.engine.depth = 30
         result = self.engine.analyse(1, TARGET, 100, search_moves=["a2a4", "h2h4"])

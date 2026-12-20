@@ -1,5 +1,6 @@
 package com.chessassist
 
+import io.github.a1175815821.chesspilot.BridgeHandshake
 import io.github.libxposed.service.HotReloadResult
 import io.github.libxposed.service.HookedTarget
 import io.github.libxposed.service.XposedService
@@ -25,6 +26,7 @@ object ModuleConnection {
                 if (api < apiLevel) return
                 service = bound
                 apiLevel = api
+                worker.execute { prepareBridge(bound) }
                 val reload = if (api >= 102) "自动热重载已启用" else "请升级到支持 API 102 的框架"
                 status = "${bound.frameworkName} · API $api · $reload"
             }
@@ -37,6 +39,26 @@ object ModuleConnection {
                 }
             }
         })
+    }
+
+    /** Remote settings are supplied by the framework, independently of app
+     * package visibility. A framework without that capability keeps the
+     * legacy path. Never log the shared value or include it in diagnostics. */
+    private fun prepareBridge(bound: XposedService) {
+        try {
+            if ((bound.frameworkProperties and XposedService.PROP_CAP_REMOTE) == 0L) return
+            val prefs = bound.getRemotePreferences(BridgeHandshake.PREFS)
+            val stored = BridgeHandshake.decode(prefs.getString(BridgeHandshake.KEY, null))
+            val key = stored ?: run {
+                val generated = BridgeHandshake.newKey()
+                if (!prefs.edit().putString(BridgeHandshake.KEY, generated).commit()) return
+                requireNotNull(BridgeHandshake.decode(generated))
+            }
+            if (service !== bound) return
+            BridgeServer.configureAuthentication(key)
+        } catch (_: Exception) {
+            // Remote preferences are optional on third-party API 102 implementations.
+        }
     }
 
     fun canReload(): Boolean = apiLevel >= 102 && service != null && !busy

@@ -2,137 +2,184 @@ package com.chessassist.ui
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
 import android.view.View
+import kotlin.math.hypot
+import kotlin.math.min
 
-/**
- * FEN 小棋盘（对局雷达卡右侧，112dp 见方）。
- *
- * 纯装饰性速览：把原始 FEN 字符串变成一眼可读的局面。解析失败画空棋盘，
- * 永不抛异常（FEN 来自桥，坏输入随时可能出现）。右下角圆点标示行棋方
- * （白=实心白，黑=实心黑+白描边）。
- */
+/** A small, orientation-aware preview. The highlighted move belongs to this
+ * exact position. Unchanged status refreshes do no parsing or drawing. */
 class FenBoardView(context: Context) : View(context) {
-
-    private val lightPaint = Paint().apply { color = Color.parseColor("#C7D2E8") }
-    private val darkPaint = Paint().apply { color = Color.parseColor("#5A6B8C") }
-    private val whitePiece = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#FAFAFA")
+    private val light = Paint().apply { color = 0xFFC3CFE0.toInt() }
+    private val dark = Paint().apply { color = 0xFF687F9D.toInt() }
+    private val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
+        strokeJoin = Paint.Join.ROUND
     }
-    private val blackPiece = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.parseColor("#161616")
-        textAlign = Paint.Align.CENTER
+    private val arrow = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        color = 0xF5FFC145.toInt()
+        strokeCap = Paint.Cap.ROUND
+        strokeJoin = Paint.Join.ROUND
     }
-    private val stmPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val stmStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        color = Color.parseColor("#FAFAFA")
-    }
-    private val clipPath = Path()
-    private val clipRect = RectF()
+    private val frame = Path()
+    private val head = Path()
+    private val bounds = RectF()
+    private val cells = CharArray(64) { ' ' }
+    private var fen: String? = null
+    private var color: String? = null
+    private var move: String? = null
+    private var valid = false
+    private var cell = 0f
+    private var baseline = 0f
+    private var from = -1
+    private var to = -1
 
-    /** 64 格，a8 在 index 0；' ' = empty square. */
-    private val cells = CharArray(64)
-    private var stmWhite = true
-    private var blackOnBottom = false
-
-    init {
-        // 初始为空棋盘（引擎未收到局面前的状态）。
-        cells.fill(' ')
-    }
-
-    fun setFen(fen: String?, userColor: String?) {
-        blackOnBottom = userColor == "b"
-        try {
-            cells.fill(' ')
-            if (fen.isNullOrBlank()) {
-                invalidate()
-                return
-            }
-            val parts = fen.trim().split("\\s+".toRegex())
-            val rows = parts[0].split("/")
-            if (rows.size != 8) throw IllegalArgumentException("rows")
-            for (r in 0 until 8) {
-                var c = 0
-                for (ch in rows[r]) {
-                    when {
-                        ch in '1'..'8' -> c += ch - '0'
-                        ch in "prnbqkPRNBQK" -> {
-                            if (c > 7) throw IllegalArgumentException("col")
-                            cells[r * 8 + c] = ch
-                            c++
-                        }
-                        else -> throw IllegalArgumentException("piece")
-                    }
-                }
-                if (c != 8) throw IllegalArgumentException("width")
-            }
-            stmWhite = parts.getOrNull(1) != "b"
-        } catch (_: Throwable) {
-            cells.fill(' ')
+    fun setFen(fen: String?, userColor: String?, recommendation: String? = null) {
+        if (this.fen == fen && color == userColor && move == recommendation) return
+        this.fen = fen
+        color = userColor
+        move = recommendation
+        valid = fen != null && readPosition(fen)
+        from = square(recommendation, 0)
+        to = square(recommendation, 2)
+        contentDescription = if (!valid) "尚无棋盘" else buildString {
+            append(if (userColor == "b") "黑方视角" else "白方视角")
+            append(if (fen?.substringAfter(' ')?.firstOrNull() == 'b') "，黑方走棋" else "，白方走棋")
+            if (recommendation != null) append("，推荐 $recommendation")
+            append("，点按放大")
         }
+        isClickable = valid
         invalidate()
     }
 
+    private fun readPosition(value: String): Boolean {
+        cells.fill(' ')
+        var row = 0
+        var file = 0
+        for (ch in value) {
+            when (ch) {
+                ' ' -> break
+                '/' -> {
+                    if (file != 8 || ++row >= 8) return false
+                    file = 0
+                }
+                in '1'..'8' -> file += ch - '0'
+                in "prnbqkPRNBQK" -> {
+                    if (file >= 8) return false
+                    cells[row * 8 + file++] = ch
+                }
+                else -> return false
+            }
+            if (file > 8) return false
+        }
+        return row == 7 && file == 8
+    }
+
+    private fun square(uci: String?, offset: Int): Int {
+        if (uci == null || uci.length !in 4..5) return -1
+        val file = uci[offset] - 'a'
+        val row = '8' - uci[offset + 1]
+        if (file !in 0..7 || row !in 0..7) return -1
+        return oriented(row * 8 + file)
+    }
+
+    private fun oriented(index: Int) = if (color == "b") 63 - index else index
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val w = MeasureSpec.getSize(widthMeasureSpec)
-        setMeasuredDimension(w, w) // 恒为正方形
+        val width = MeasureSpec.getSize(widthMeasureSpec)
+        val size = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY)
+            min(width, MeasureSpec.getSize(heightMeasureSpec)) else width
+        setMeasuredDimension(size, size)
+    }
+
+    override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
+        cell = min(w, h) / 8f
+        val radius = min(12f * resources.displayMetrics.density, cell * 0.65f)
+        frame.reset()
+        bounds.set(0f, 0f, w.toFloat(), h.toFloat())
+        frame.addRoundRect(bounds, radius, radius, Path.Direction.CW)
+        ink.textSize = cell * 0.86f
+        baseline = -(ink.ascent() + ink.descent()) / 2f
+        ink.strokeWidth = cell * 0.072f
     }
 
     override fun onDraw(canvas: Canvas) {
-        val density = resources.displayMetrics.density
-        val cell = width / 8f
-        val corner = 10f * density
-
-        clipRect.set(0f, 0f, width.toFloat(), height.toFloat())
-        clipPath.reset()
-        clipPath.addRoundRect(clipRect, corner, corner, Path.Direction.CW)
         canvas.save()
-        canvas.clipPath(clipPath)
-
-        val textSize = cell * 0.66f
-        whitePiece.textSize = textSize
-        blackPiece.textSize = textSize
-        // 字形垂直居中：baseline = 格心 - (ascent+descent)/2
-        val fm = whitePiece.fontMetrics
-        val dy = -(fm.ascent + fm.descent) / 2f
-
-        for (r in 0 until 8) {
-            for (c in 0 until 8) {
-                val left = c * cell
-                val top = r * cell
-                canvas.drawRect(left, top, left + cell, top + cell, if ((r + c) % 2 == 0) lightPaint else darkPaint)
-                val index = r * 8 + c
-                val p = cells[if (blackOnBottom) 63 - index else index]
-                if (p != ' ') {
-                    val glyph = glyphOf(p)
-                    val paint = if (p.isUpperCase()) whitePiece else blackPiece
-                    canvas.drawText(glyph, left + cell / 2f, top + cell / 2f + dy, paint)
-                }
+        canvas.clipPath(frame)
+        val highlight = valid && from >= 0 && to >= 0 && from != to
+        light.color = if (valid) 0xFFC8D4E4.toInt() else 0xFF354458.toInt()
+        dark.color = if (valid) 0xFF667F9E.toInt() else 0xFF263346.toInt()
+        for (index in 0..63) {
+            val file = index % 8
+            val row = index / 8
+            val x = file * cell
+            val y = row * cell
+            val paint = if ((row + file) % 2 == 0) light else dark
+            canvas.drawRect(x, y, x + cell, y + cell, paint)
+            if (highlight && (index == from || index == to)) {
+                arrow.style = Paint.Style.FILL
+                arrow.color = if (index == to) 0xDDFDB731.toInt() else 0xA6FFDC7B.toInt()
+                canvas.drawRect(x, y, x + cell, y + cell, arrow)
             }
+            if (!valid) continue
+            val piece = cells[oriented(index)]
+            if (piece == ' ') continue
+            val cx = x + cell / 2f
+            val cy = y + cell / 2f + baseline
+            val mark = glyph(piece)
+            if (piece.isUpperCase()) {
+                ink.style = Paint.Style.STROKE
+                ink.color = 0xFF192433.toInt()
+                canvas.drawText(mark, cx, cy, ink)
+            }
+            ink.style = Paint.Style.FILL
+            ink.color = if (piece.isUpperCase()) 0xFFFFFFFF.toInt() else 0xFF0E1521.toInt()
+            canvas.drawText(mark, cx, cy, ink)
         }
-
-        // 行棋方指示点（右下）
-        val dotR = 3f * density
-        val cx = width - 5f * density
-        val cy = height - 5f * density
-        if (stmWhite) {
-            stmPaint.color = Color.parseColor("#FAFAFA")
-            canvas.drawCircle(cx, cy, dotR, stmPaint)
-        } else {
-            stmPaint.color = Color.parseColor("#161616")
-            canvas.drawCircle(cx, cy, dotR, stmPaint)
-            stmStroke.strokeWidth = density
-            canvas.drawCircle(cx, cy, dotR, stmStroke)
+        if (!valid) {
+            ink.style = Paint.Style.FILL
+            ink.color = 0xFF16202D.toInt()
+            canvas.drawCircle(4f * cell, 4f * cell, 1.8f * cell, ink)
+            ink.color = Ui.GOLD
+            ink.textSize = cell * 2.2f
+            canvas.drawText("♞", 4f * cell, 4f * cell - (ink.ascent() + ink.descent()) / 2f, ink)
+            ink.textSize = cell * 0.86f
+        } else if (highlight) {
+            drawArrow(canvas)
         }
         canvas.restore()
     }
 
-    private fun glyphOf(p: Char): String = when (p.lowercaseChar()) {
+    private fun drawArrow(canvas: Canvas) {
+        val x = (from % 8 + 0.5f) * cell
+        val y = (from / 8 + 0.5f) * cell
+        val dx = (to % 8 - from % 8) * cell
+        val dy = (to / 8 - from / 8) * cell
+        val length = hypot(dx, dy)
+        val ux = dx / length
+        val uy = dy / length
+        val endX = x + dx - ux * cell * 0.1f
+        val endY = y + dy - uy * cell * 0.1f
+        val baseX = endX - ux * cell * 0.35f
+        val baseY = endY - uy * cell * 0.35f
+        head.reset()
+        head.moveTo(baseX - uy * cell * 0.26f, baseY + ux * cell * 0.26f)
+        head.lineTo(endX, endY)
+        head.lineTo(baseX + uy * cell * 0.26f, baseY - ux * cell * 0.26f)
+        head.close()
+        for (outline in 1 downTo 0) {
+            arrow.color = if (outline == 1) 0xC0573500.toInt() else 0xFFFFCC4F.toInt()
+            arrow.strokeWidth = cell * (0.14f + outline * 0.09f)
+            canvas.drawLine(x + ux * cell * 0.27f, y + uy * cell * 0.27f, baseX, baseY, arrow)
+            arrow.style = if (outline == 1) Paint.Style.FILL_AND_STROKE else Paint.Style.FILL
+            arrow.strokeWidth = cell * 0.08f
+            canvas.drawPath(head, arrow)
+        }
+    }
+
+    private fun glyph(piece: Char) = when (piece.lowercaseChar()) {
         'k' -> "♚"
         'q' -> "♛"
         'r' -> "♜"

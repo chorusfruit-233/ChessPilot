@@ -1,52 +1,29 @@
 #!/usr/bin/env python3
-"""ChessPilot-PC: desktop Stockfish server for the ChessPilot phone companion.
+"""ChessPilot desktop engine. Python 3.8+, no external packages.
 
-Standalone project (sibling of the ChessPilot phone repo, NOT part of it):
-the phone sends FENs over LAN TCP, this PC crunches them with desktop
-Stockfish 19 and sends back bestmove/score/depth. Zero third-party
-dependencies — Python 3.8+ stdlib only.
+One UTF-8 JSON object per line. "info" advertises protocol 2, "ping" replies
+with "pong". "analyse" and "ponder" accept id, fen, movetimeMs and depth.
+A positive depth wins, then an explicit move time, then the server defaults.
+"analyse" also accepts searchMoves. "ponder" requires ponderMove and streams
+completed principal variations as ponder_info. A bounded search runs to its
+requested limit and autoResult optionally delivers the final reply immediately.
+Legacy clients retrieve it via ponderhit. Results echo the original search id.
+"stop" drains any outstanding search before returning a stopped acknowledgement.
 
-Protocol (UTF-8 JSON, one object per line, phone -> this server):
-  {"t":"analyse","id":N,"fen":"...","movetimeMs":M,"depth":D}
-      -> {"t":"result","id":N,"uci":"e2e4","ponder":"e7e5",
-          "scoreCp":35,"depth":28,"isMate":false}
-      Think shape: the request's movetimeMs/depth WIN when > 0 (the phone's
-      remote sliders); --movetime/--depth below are defaults for clients that
-      omit them. Threads/hash stay server-side (need a process restart).
-  {"t":"ponder","id":N,"fen":"...","ponderMove":"e7e5",
-   "movetimeMs":M,"depth":D,"bounded":true}
-      -> searches the predicted position and streams completed PVs:
-         {"t":"ponder_info","id":N,"uci":"g1f3","ponder":"b8c6",
-          "scoreCp":25,"depth":18,"isMate":false,"fen":"<predicted position>"}.
-      The phone can reuse this prepared reply when the prediction is confirmed.
-  {"t":"ponderhit","id":M}
-      -> sends UCI stop to finalize searched work, then {"t":"result","id":N,...}.
-      NOTE the id echo: the reply carries the PONDER command's id (N), not
-      the hit's (M) — the phone matches replies to its ponder reader.
-  {"t":"stop","id":N}   -> cancels the running search, {"t":"stopped","id":N}.
-  {"t":"ping"}          -> {"t":"pong"}.
-  {"t":"info"}          -> {"t":"info","name":"Stockfish 19",
-                            "threads":16,"hash":2048,"movetime":3000,"depth":0}.
-  Errors: {"t":"error","id":N,"message":"..."} (malformed FEN, engine dead...).
-
-Engine binary: --engine PATH, else ./engine/*.exe, else auto-downloaded from
-the official Stockfish site (SF 19 Windows x86-64 universal zip).
-
-Usage:
-  python pc_engine.py                      # 0.0.0.0:41718, auto engine, 16T/2G/3s
-  python pc_engine.py --port 41718 --threads 8 --hash 1024 --movetime 2000
-  python pc_engine.py --engine C:\\Tools\\stockfish.exe
-  python pc_engine.py --selftest           # startpos smoke test, then exit
+Connect only on a trusted LAN. See README.md for resource and access settings.
 """
 import argparse
+from contextlib import suppress
+import hashlib
 import json
-import queue
+import os
 import re
 import select
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -56,74 +33,236 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ENGINE_DIR = HERE / "engine"
 SF19_WIN_URL = (
-    "https://github.com/official-stockfish/Stockfish/releases/latest/download/"
+    "https://github.com/official-stockfish/Stockfish/releases/download/sf_19/"
     "stockfish-windows-x86-64-universal.zip"
 )
+SF19_SHA256 = "3c8bf1f9ea66a09350a40df4f632288285ac206d99f33ab5842c408fc30b48a7"
+BINARY_NAME = "stockfish-windows-x86-64-universal.exe"
+MOVE = re.compile(r"[a-h][1-8][a-h][1-8][qrbn]?")
+MAX_FRAME = 16384
+MAX_MOVETIME = 180000
+MAX_DEPTH = 128
+MAX_REVERSIBLE_PLIES = 75 * 2
 
-# ---------------------------------------------------------------- logging ---
 
 def log(msg):
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-# ------------------------------------------------------- engine download ---
-
 def find_engine_binary():
-    # Recursive: the official zip nests the exe one level down
-    # (engine/stockfish/stockfish-windows-x86-64-universal.exe).
-    exes = sorted(ENGINE_DIR.rglob("*.exe"))
-    # Skip anything that is clearly not the engine (none known today, but a
-    # source-tree layout ships alongside — match the stockfish naming).
-    sf = [e for e in exes if "stockfish" in e.name.lower()] or exes
-    if not sf:
-        return None
-    if len(sf) == 1:
-        return sf[0]
-    for e in sf:  # prefer AVX2 on multi-binary packs
-        if "avx2" in e.name.lower():
-            return e
-    return sf[0]
+    binaries = sorted(e for e in ENGINE_DIR.rglob("*.exe") if "stockfish" in e.name.lower())
+    return next((p for p in binaries if p.name == BINARY_NAME), binaries[0] if binaries else None)
+
+
+def download_engine():
+    """Install only the verified SF19 executable. Failed transfers leave no partial binary."""
+    ENGINE_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=ENGINE_DIR) as work:
+        archive = Path(work, "download.zip")
+        sha = hashlib.sha256()
+        with urllib.request.urlopen(SF19_WIN_URL, timeout=30) as src, archive.open("wb") as out:
+            while True:
+                chunk = src.read(1024 * 1024)
+                if not chunk:
+                    break
+                if out.tell() + len(chunk) > 96 * 1024 * 1024:
+                    raise ValueError("unexpected Stockfish archive size")
+                sha.update(chunk)
+                out.write(chunk)
+        if sha.hexdigest() != SF19_SHA256:
+            raise ValueError("Stockfish 19 SHA-256 mismatch")
+        staged = Path(work, "verified.tmp")
+        with zipfile.ZipFile(archive) as z, z.open("stockfish/" + BINARY_NAME) as src, staged.open("wb") as out:
+            shutil.copyfileobj(src, out)
+        target = ENGINE_DIR / BINARY_NAME
+        staged.replace(target)
+        return target
 
 
 def ensure_engine(explicit):
     if explicit:
-        p = Path(explicit)
-        if not p.is_file():
-            sys.exit(f"engine not found: {explicit}")
-        return p
+        path = Path(explicit).expanduser().resolve()
+        if not path.is_file():
+            sys.exit(f"engine not found: {path}")
+        return path
+    if os.name != "nt":
+        path = shutil.which("stockfish")
+        if path:
+            return Path(path)
+        sys.exit("Install Stockfish or pass --engine PATH")
     found = find_engine_binary()
     if found:
-        log(f"engine: {found}")
         return found
-    log("no engine in ./engine/, downloading Stockfish 19 (official site)...")
-    ENGINE_DIR.mkdir(exist_ok=True)
-    zpath = ENGINE_DIR / "stockfish-win.zip"
+    log("downloading Stockfish 19 from the official release...")
     try:
-        urllib.request.urlretrieve(SF19_WIN_URL, zpath)
-    except Exception as e:
-        sys.exit(f"download failed ({e}); download manually from "
+        return download_engine()
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile) as exc:
+        sys.exit(f"download failed ({exc}). Get Stockfish from "
                  "https://stockfishchess.org/download/ and pass --engine PATH")
-    try:
-        with zipfile.ZipFile(zpath) as z:
-            z.extractall(ENGINE_DIR)
-    except Exception as e:
-        sys.exit(f"unzip failed ({e})")
-    try:
-        zpath.unlink()
-    except OSError:
-        pass
-    found = find_engine_binary()
-    if not found:
-        sys.exit(f"extracted but no .exe found in {ENGINE_DIR}")
-    log(f"engine ready: {found}")
-    return found
 
 
-# ------------------------------------------------------------- engine UCI ---
+def error(rid, message):
+    return {"t": "error", "id": rid, "message": message}
+
+
+def valid_move(move):
+    return isinstance(move, str) and MOVE.fullmatch(move) is not None and move[:2] != move[2:4]
+
+
+def valid_position(fen):
+    """Validate the standard-chess subset used by the phone before writing UCI."""
+    if not isinstance(fen, str) or not 20 <= len(fen) <= 110 or not fen.isascii():
+        return False
+    parts = fen.split(" ")
+    if len(parts) != 6:
+        return False
+    layout, turn, castle, ep, half, full = parts
+    if turn not in ("w", "b"):
+        return False
+    if castle != "-" and (not re.fullmatch("[KQkq]{1,4}", castle) or len(set(castle)) != len(castle)):
+        return False
+    if ep != "-" and not re.fullmatch("[a-h]" + ("6" if turn == "w" else "3"), ep):
+        return False
+    if not (half.isdigit() and full.isdigit() and 0 <= int(half) <= 32767 and 0 <= int(full) <= 100000):
+        return False
+    ranks = layout.split("/")
+    if len(ranks) != 8:
+        return False
+    board = {}
+    for rank, row in enumerate(reversed(ranks)):
+        file = 0
+        for c in row:
+            if c in "12345678":
+                file += int(c)
+            elif c in "PNBRQKpnbrqk":
+                if rank in (0, 7) and c in "pP":
+                    return False
+                board[file, rank] = c
+                file += 1
+            else:
+                return False
+        if file != 8:
+            return False
+    for king, pawn, queen, rook, knight, bishop in ("KPQRNB", "kpqrnb"):
+        extra = sum(max(0, layout.count(piece) - 2) for piece in (rook, knight, bishop))
+        extra += max(0, layout.count(queen) - 1)
+        if layout.count(king) != 1 or extra + layout.count(pawn) > 8:
+            return False
+    # Stockfish exits if the non-moving side's king can be captured.
+    white = turn == "w"
+    target = "k" if white else "K"
+    x, y = next(square for square, piece in board.items() if piece == target)
+    for (f, r), c in board.items():
+        if c.isupper() != white:
+            continue
+        dx, dy = x - f, y - r
+        a, b = abs(dx), abs(dy)
+        piece = c.lower()
+        if (piece == "p" and a == 1 and dy == (1 if white else -1) or
+                piece == "n" and a * b == 2 or piece == "k" and max(a, b) == 1):
+            return False
+        if (piece in "rq" and not a * b) or (piece in "bq" and a == b):
+            length = max(a, b)
+            if all((f + dx * i // length, r + dy * i // length) not in board for i in range(1, length)):
+                return False
+    return True
+
+
+def position_command(fen, root=None, moves=None):
+    """The phone supplies only a verified reversible suffix. Check the UCI
+    grammar, ply counters and bounds here before handing the line to Stockfish."""
+    if root is None and moves is None:
+        return "position fen " + fen
+    if not (valid_position(root) and isinstance(moves, list) and 1 <= len(moves) <= MAX_REVERSIBLE_PLIES and
+            all(valid_move(m) for m in moves)):
+        return None
+    start, current = root.split(), fen.split()
+
+    def ply(fields):
+        return int(fields[5]) * 2 + (fields[1] == "b")
+
+    if int(start[4]) + len(moves) != int(current[4]) or ply(start) + len(moves) != ply(current):
+        return None
+    return "position fen " + root + " moves " + " ".join(moves)
+
+
+class Search:
+    """All output until the next bestmove belongs to this request alone."""
+
+    def __init__(self, rid, ponder, seconds, update, complete):
+        self.rid = rid
+        self.ponder = ponder
+        self.deadline = time.monotonic() + seconds
+        self.update = update
+        self.complete = complete
+        self.done = threading.Event()
+        self.cancelled = False
+        self.fen = None
+        self.pv = None
+        self.mate = False
+        self.result = None
+
+    def consume(self, line):
+        if line.startswith("bestmove "):
+            try:
+                if not self.cancelled:
+                    self.finish(line)
+                    if self.complete:
+                        self.complete(self.result)
+            finally:
+                self.done.set()
+            return
+        if self.cancelled:
+            return
+        if line.startswith("Fen: "):
+            self.fen = line[5:].strip()
+            return
+        if not line.startswith("info depth ") or (self.ponder and self.fen is None):
+            return
+        if line.startswith("info depth 0 "):
+            self.mate = " score mate 0" in line
+        if " pv " not in line or "lowerbound" in line or "upperbound" in line:
+            return
+        head, variation = line.split(" pv ", 1)
+        words = head.split()
+        moves = variation.split(None, 2)
+        if not moves or not valid_move(moves[0]):
+            return
+        try:
+            depth = int(words[2])
+            index = words.index("score")
+            kind, value = words[index + 1], int(words[index + 2])
+            if kind not in ("mate", "cp") or depth <= 0:
+                return
+            self.pv = dict(uci=moves[0], ponder=moves[1] if len(moves) > 1 and valid_move(moves[1]) else None,
+                           scoreCp=value * 10000 if kind == "mate" else value, isMate=kind == "mate", depth=depth)
+            for key, label in (("nodes", "nodes"), ("nps", "nps"), ("time", "timeMs")):
+                if key in words:
+                    self.pv[label] = int(words[words.index(key) + 1])
+        except (ValueError, IndexError):
+            return
+        if self.update:
+            self.update(dict(self.pv, t="ponder_info", id=self.rid, fen=self.fen))
+
+    def finish(self, line):
+        words = line.split()
+        move = words[1] if len(words) > 1 else ""
+        terminal = move in ("0000", "(none)")
+        if not (terminal or valid_move(move)) or (self.ponder and self.fen is None):
+            self.result = error(self.rid, "bad engine reply")
+            return
+        pv = self.pv if self.pv and self.pv["uci"] == move else {}
+        self.result = dict({"depth": 0, "scoreCp": 0 if terminal else None, "isMate": terminal and self.mate},
+                           **pv)
+        prediction = words[3] if len(words) > 3 and words[2] == "ponder" and valid_move(words[3]) else None
+        self.result.update(t="result", id=self.rid, uci="(none)" if terminal else move, ponder=prediction)
+        if self.fen:
+            self.result["fen"] = self.fen
+
 
 class Engine:
-    """One desktop Stockfish process. Single-job discipline (phone never has
-    analyse+ponder in flight at once): every public method holds `lock`."""
+    """One serialized UCI stream per connection. Only the stdout thread reads
+    replies. The command owner waits for bestmove before replacing a search."""
 
     def __init__(self, binary, threads, hash_mb, movetime_ms, depth):
         self.binary = str(binary)
@@ -132,600 +271,403 @@ class Engine:
         self.movetime_ms = movetime_ms
         self.depth = depth
         self.lock = threading.RLock()
-        self.stop_lock = threading.Lock()
         self.proc = None
-        self.lines = queue.Queue()
         self.reader = None
-        self.alive = False
-        self.engine_name = "Stockfish ?"
-        # Ponder state (set while a `go ponder` search runs).
-        self.pondering = False
-        self.ponder_result = None
+        self.current = None
+        self.engine_name = "Stockfish"
         self.ponder_event = threading.Event()
-        # The ponder COMMAND's id (not the later ponderhit's): replies echo
-        # this so the phone can match them to its ponder reader. Without it
-        # the phone's id check would skip its own hit reply and hang the
-        # ponder thread into a false "hung engine" kill.
-        self.ponder_req_id = None
-        # Drain fence for the sniffer (see _sync).
-        self.syncing = False
-        # Ponder score accumulators (fed by the sniffer thread, read on
-        # bestmove): a ponder-hit result needs score/depth too, otherwise the
-        # phone shows "-" winrate and trips its shallow-depth alarm.
-        self._sniff_score = None
-        self._sniff_mate = False
-        self._sniff_depth = 0
-        self.ponder_update = None
-        self.ponder_fen = None
-        self.sniffer_stop = threading.Event()
 
-    # -- lifecycle ------------------------------------------------------
     def start(self):
-        self.sniffer_stop = threading.Event()
-        self.proc = subprocess.Popen(
-            [self.binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, text=True, bufsize=1,
-        )
-        self.alive = True
-        self.reader = threading.Thread(target=self._read_loop, args=(self.proc, self.lines), daemon=True)
-        self.reader.start()
-        self._send("uci")
-        if not self._wait_prefix("uciok", 15):
-            raise RuntimeError("uciok timeout")
-        self._send(f"setoption name Threads value {self.threads}")
-        self._send(f"setoption name Hash value {self.hash_mb}")
-        self._send("setoption name MultiPV value 1")
-        self._send("isready")
-        if not self._wait_prefix("readyok", 15):
-            raise RuntimeError("readyok timeout")
-        log(f"engine up: {self.engine_name} "
-            f"(threads={self.threads} hash={self.hash_mb}MB "
-            f"movetime={self.movetime_ms}ms depth={self.depth or 'time-based'})")
-        threading.Thread(target=_ponder_sniffer, args=(self, self.sniffer_stop), daemon=True).start()
+        with self.lock:
+            if self.proc is not None:
+                self.stop()
+            proc = self.proc = subprocess.Popen(
+                [self.binary], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", bufsize=1,
+                # Ctrl+C belongs to the server. Give it a chance to stop the
+                # reader and reap each child with a normal UCI quit first.
+                start_new_session=os.name == "posix",
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0,
+            )
+            uci, ready = threading.Event(), threading.Event()
+            self.reader = threading.Thread(target=self._read_loop, args=(proc, uci, ready),
+                                           name="stockfish-output", daemon=True)
+            self.reader.start()
+            try:
+                self._send("uci")
+                if not uci.wait(15) or proc.poll() is not None:
+                    raise RuntimeError("engine failed to initialize")
+                self._send(f"setoption name Threads value {self.threads}")
+                self._send(f"setoption name Hash value {self.hash_mb}")
+                self._send("isready")
+                if not ready.wait(15) or proc.poll() is not None:
+                    raise RuntimeError("engine failed to configure")
+            except BaseException:
+                self.stop()
+                raise
+            log(f"engine up: {self.engine_name} ({self.threads} threads, {self.hash_mb} MB)")
 
     def stop(self):
-        # Disconnect cleanup and server shutdown can both stop this process.
-        # Wait for the first cleanup to reap it before the server can exit.
-        with self.stop_lock:
-            self._stop()
-
-    def _stop(self):
-        self.sniffer_stop.set()
-        self.alive = False
-        proc = self.proc
-        self.proc = None
-        if proc is None:
-            return
-        try:
-            if proc.stdin:
-                proc.stdin.write("quit\n")
-                proc.stdin.flush()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=3)
-        except Exception:
+        with self.lock:
+            proc, self.proc = self.proc, None
+            job, self.current = self.current, None
+            if job:
+                job.cancelled = True
+                job.done.set()
+            if proc is None:
+                return
             try:
-                proc.kill()
+                if proc.poll() is None:
+                    proc.stdin.write("quit\n")
+                    proc.stdin.flush()
+                    proc.wait(timeout=1)
+            except (OSError, ValueError, subprocess.TimeoutExpired):
+                with suppress(ProcessLookupError):
+                    proc.kill()
                 proc.wait(timeout=3)
-            except Exception:
-                pass
-        if self.reader is not threading.current_thread() and self.reader is not None:
-            self.reader.join(timeout=1)
-        for stream in (proc.stdin, proc.stdout):
-            if stream is not None:
-                stream.close()
+            finally:
+                if self.reader is not threading.current_thread():
+                    self.reader.join(timeout=1)
+                # A killed engine can also break the implicit flush in close().
+                # Always release both pipe handles, even on that path.
+                for pipe in (proc.stdin, proc.stdout):
+                    with suppress(OSError, ValueError):
+                        pipe.close()
 
     def restart(self):
-        log("restarting engine...")
-        try:
-            self.stop()
-        except Exception:
-            pass
-        self.lines = queue.Queue()
-        self.pondering = False
-        self.ponder_result = None
-        self.ponder_event.clear()
-        self.ponder_req_id = None
-        self.syncing = False
         self.start()
 
-    # -- IO -------------------------------------------------------------
     def _send(self, cmd):
-        if not self.proc or not self.proc.stdin:
-            raise RuntimeError("engine not running")
+        if "\n" in cmd or "\r" in cmd:
+            raise ValueError("invalid command")
         self.proc.stdin.write(cmd + "\n")
         self.proc.stdin.flush()
 
-    def _read_loop(self, proc, lines):
+    def _read_loop(self, proc, uci, ready):
         try:
-            for line in proc.stdout:
-                line = line.strip()
-                if not line:
-                    continue
+            for raw in proc.stdout:
+                if proc is not self.proc:
+                    return
+                line = raw.strip()
                 if line.startswith("id name "):
-                    self.engine_name = line[len("id name "):]
-                    continue
-                lines.put(line)
-        except Exception:
-            pass
+                    self.engine_name = line[8:128]
+                elif line == "uciok":
+                    uci.set()
+                elif line == "readyok":
+                    ready.set()
+                else:
+                    job = self.current
+                    if job is not None and not job.done.is_set():
+                        job.consume(line)
+        except (OSError, ValueError) as exc:
+            if proc is self.proc:
+                log(f"engine stream closed: {exc}")
         finally:
-            lines.put(None)  # EOF belongs to this process, never its replacement.
+            if proc is self.proc:
+                job = self.current
+                if job and not job.done.is_set():
+                    job.result = error(job.rid, "engine exited")
+                    job.done.set()
+                    if job.complete and not job.cancelled:
+                        try:
+                            job.complete(job.result)
+                        except OSError:
+                            pass
+                if proc.poll() is None:
+                    proc.kill()
+            uci.set()
+            ready.set()
 
-    def _wait_prefix(self, prefix, timeout):
-        end = time.time() + timeout
-        while time.time() < end:
-            try:
-                line = self.lines.get(timeout=max(0.1, end - time.time()))
-            except queue.Empty:
-                return False
-            if line is None:
-                return False
-            if line.startswith(prefix):
-                return True
-        return False
-
-    def _sync(self):
-        """Stop anything running and drain to a clean readyok. Returns False
-        when the engine is unresponsive (caller restarts it)."""
-        # Fence the sniffer out while draining: it would otherwise steal the
-        # readyok (stalling us 10 s) or attach a stale bestmove to fresh state.
-        self.syncing = True
-        try:
-            try:
-                self._send("stop")
-                # SF19 answers isready even while its search is still stopping.
-                # setoption waits for search completion, fencing old bestmove.
-                self._send("setoption name MultiPV value 1")
-                self._send("isready")
-            except Exception:
-                return False
-            end = time.time() + 10
-            while time.time() < end:
+    def cancel(self):
+        """Complete the old search before a stopped acknowledgement or new go."""
+        with self.lock:
+            job = self.current
+            if job is None:
+                return
+            job.cancelled = True
+            if not job.done.is_set():
                 try:
-                    line = self.lines.get(timeout=max(0.1, end - time.time()))
-                except queue.Empty:
-                    return False
-                if line is None:
-                    return False
-                if line.startswith("readyok"):
-                    return True
-                # else: stale bestmove/info from the killed search — discard.
-            return False
-        finally:
-            self.syncing = False
+                    self._send("stop")
+                except OSError:
+                    self.stop()
+                    return
+                if not job.done.wait(1):
+                    self.stop()
+            self.current = None
 
-    @staticmethod
-    def _sane_fen(fen):
-        try:
-            return len(fen.strip().split()) == 6
-        except Exception:
-            return False
-
-    @staticmethod
-    def _go_cmd(movetime_ms, depth):
-        if depth and depth > 0:
-            return f"go depth {depth}"
-        return f"go movetime {movetime_ms}"
-
-    def _collect_result(self, req_id, timeout, disconnected=None):
-        """Read lines until bestmove (single-job: any bestmove is ours)."""
-        depth = 0
-        score = None
-        is_mate = False
-        end = time.time() + timeout
-        while time.time() < end:
-            if disconnected is not None and disconnected():
-                raise ConnectionAbortedError("phone disconnected during search")
-            try:
-                remaining = max(0.0, end - time.time())
-                line = self.lines.get(timeout=min(remaining, 0.2) if disconnected else remaining)
-            except queue.Empty:
-                continue
-            if line is None:
-                break
-            if line.startswith("info depth "):
-                try:
-                    d = int(line[len("info depth "):].split()[0])
-                    depth = max(depth, d)
-                except (ValueError, IndexError):
-                    pass
-                if " score cp " in line and " pv " in line:
-                    try:
-                        score = int(line.split(" score cp ")[1].split()[0])
-                        is_mate = False
-                    except (ValueError, IndexError):
-                        pass
-                elif " score mate " in line:
-                    try:
-                        score = int(line.split(" score mate ")[1].split()[0]) * 10000
-                        is_mate = True
-                    except (ValueError, IndexError):
-                        pass
-            elif line.startswith("bestmove"):
-                parts = line.split()
-                uci = parts[1] if len(parts) > 1 else None
-                ponder = None
-                if " ponder " in line:
-                    ponder = line.split(" ponder ", 1)[1].strip() or None
-                if not uci:
-                    break
-                return {"t": "result", "id": req_id, "uci": uci,
-                        "ponder": ponder, "scoreCp": score,
-                        "depth": depth, "isMate": is_mate}
-        return None
-
-    # -- jobs (all hold `lock`: one job at a time) ----------------------
-    def analyse(self, req_id, fen, movetime_ms=0, depth=0, disconnected=None, search_moves=None):
+    def _launch(self, rid, fen, movetime_ms, depth, *, prediction=None, bounded=True,
+                search_moves=None, update=None, complete=None, root=None, moves=None):
+        if not valid_position(fen):
+            return error(rid, "invalid position")
+        if type(movetime_ms) is not int or not 0 <= movetime_ms <= MAX_MOVETIME:
+            return error(rid, "invalid movetimeMs")
+        if type(depth) is not int or not 0 <= depth <= MAX_DEPTH:
+            return error(rid, "invalid depth")
         if search_moves is not None and not (
                 isinstance(search_moves, list) and 0 < len(search_moves) <= 256 and
-                all(isinstance(m, str) and re.fullmatch(r"[a-h][1-8][a-h][1-8][qrbn]?", m)
-                    for m in search_moves)):
-            return {"t": "error", "id": req_id, "message": "invalid searchMoves"}
+                all(valid_move(m) for m in search_moves) and len(set(search_moves)) == len(search_moves)):
+            return error(rid, "invalid searchMoves")
+        if prediction is not None and not valid_move(prediction):
+            return error(rid, "invalid ponderMove")
+        position = position_command(fen, root, moves)
+        if position is None:
+            return error(rid, "invalid position history")
+        use_mt = movetime_ms or self.movetime_ms
+        use_d = depth or (0 if movetime_ms else self.depth)
+        go = "go" if bounded else "go ponder"
+        go += f" depth {use_d}" if use_d else f" movetime {use_mt}"
+        if search_moves:
+            go += " searchmoves " + " ".join(search_moves)
+        budget = 180 if use_d or not bounded else use_mt / 1000 + 10
         with self.lock:
-            if not self._sane_fen(fen):
-                return {"t": "error", "id": req_id,
-                        "message": "malformed FEN (need 6 fields)"}
-            if not self._sync():
-                self.restart()
-                if not self._sync():
-                    return {"t": "error", "id": req_id,
-                            "message": "engine unresponsive"}
-            # Request wins when present (phone remote sliders); server flags
-            # are defaults for clients that omit them.
-            use_mt = movetime_ms if movetime_ms > 0 else self.movetime_ms
-            use_d = depth if depth > 0 or search_moves else self.depth
-            self.pondering = False
-            self.ponder_result = None
-            self.ponder_event.clear()
-            self.ponder_req_id = None
-            self._sniff_reset()
+            self.cancel()
+            if self.proc is None or self.proc.poll() is not None:
+                self.start()
+            job = self.current = Search(rid, prediction is not None, budget, update, complete)
             try:
-                self._send(f"position fen {fen}")
-                go = self._go_cmd(use_mt, use_d)
-                if search_moves:
-                    go += " searchmoves " + " ".join(search_moves)
+                if prediction is not None:
+                    self.ponder_event = job.done
+                    position += (" " if moves else " moves ") + prediction
+                self._send(position)
+                if moves or prediction is not None:
+                    self._send("d")
                 self._send(go)
-            except Exception as e:
-                return {"t": "error", "id": req_id, "message": f"send: {e}"}
-            budget = 180 if use_d else (use_mt / 1000 + 30)
-            t0 = time.time()
-            res = self._collect_result(req_id, budget, disconnected)
-            dt = time.time() - t0
-            if res is None:
-                log(f"analyse #{req_id}: TIMEOUT after {dt:.1f}s, restarting engine")
-                try:
-                    self.restart()
-                except Exception as e:
-                    return {"t": "error", "id": req_id,
-                            "message": f"engine died: {e}"}
-                return {"t": "error", "id": req_id,
-                        "message": "search timeout (engine restarted)"}
-            log(f"analyse #{req_id}: {res['uci']} depth={res['depth']} "
-                f"score={res['scoreCp']} ({dt:.2f}s)")
-            return res
+            except (OSError, ValueError):
+                self.stop()
+                return error(rid, "engine write failed")
+            return job
 
-    def ponder(self, req_id, fen, ponder_move, movetime_ms=0, depth=0, on_update=None, bounded=False):
-        with self.lock:
-            if not self._sane_fen(fen):
-                return {"t": "error", "id": req_id,
-                        "message": "malformed FEN (need 6 fields)"}
-            if not self._sync():
-                self.restart()
-                if not self._sync():
-                    return {"t": "error", "id": req_id,
-                            "message": "engine unresponsive"}
-            # Stream completed PVs while Stockfish withholds bestmove. A hit
-            # finalizes the current work with stop, without another time budget.
-            use_d = depth if depth > 0 else self.depth
-            use_mt = movetime_ms if movetime_ms > 0 else self.movetime_ms
-            if bounded:
-                go = self._go_cmd(use_mt, depth)
-            elif use_d > 0:
-                go = f"go ponder depth {use_d}"
-            elif use_mt > 0:
-                go = f"go ponder movetime {use_mt}"
-            else:
-                go = "go ponder"
-            self.pondering = True
-            self.ponder_result = None
-            self.ponder_event.clear()
-            self.ponder_req_id = req_id
-            self.ponder_update = on_update
-            self.ponder_fen = None
-            self._sniff_reset()
-            try:
-                self._send(f"position fen {fen} moves {ponder_move}")
-                self._send("d")
-                self._send(go)
-            except Exception as e:
-                self.pondering = False
-                self.ponder_req_id = None
-                return {"t": "error", "id": req_id, "message": f"send: {e}"}
-            log(f"ponder #{req_id}: reply to {ponder_move} ({go})")
-            return None  # result arrives via ponderhit (or stop)
+    def analyse(self, req_id, fen, movetime_ms=0, depth=0, disconnected=None, search_moves=None,
+                complete=None, root=None, moves=None):
+        job = self._launch(req_id, fen, movetime_ms, depth, search_moves=search_moves, complete=complete,
+                           root=root, moves=moves)
+        if isinstance(job, dict):
+            return job
+        if complete:
+            return None
+        # Local self-test and callers using the synchronous Python API.
+        while not job.done.is_set():
+            remaining = job.deadline - time.monotonic()
+            if remaining <= 0 or disconnected and disconnected():
+                with self.lock:
+                    if job is self.current:
+                        self.cancel()
+                return error(req_id, "search interrupted")
+            job.done.wait(min(remaining, 0.2) if disconnected else remaining)
+        return job.result or error(req_id, "cancelled")
+
+    def ponder(self, req_id, fen, ponder_move, movetime_ms=0, depth=0, on_update=None,
+               bounded=False, complete=None, root=None, moves=None):
+        if not valid_move(ponder_move):
+            return error(req_id, "invalid ponderMove")
+        job = self._launch(req_id, fen, movetime_ms, depth, prediction=ponder_move, bounded=bounded,
+                           update=on_update, complete=complete, root=root, moves=moves)
+        return job if isinstance(job, dict) else None
 
     def ponderhit(self, req_id):
         with self.lock:
-            if not self.pondering:
-                return {"t": "error", "id": req_id,
-                        "message": "not pondering"}
-            try:
+            job = self.current
+            if not job or not job.ponder or job.complete is not None:
+                return error(req_id, "not pondering")
+            if not job.done.is_set():
                 self._send("stop")
-            except Exception as e:
-                self.pondering = False
-                return {"t": "error", "id": req_id, "message": f"send: {e}"}
-        # The sniffer needs this lock to consume bestmove, so wait outside it.
-        # stop finalizes the existing iteration; do not wait out another budget.
-        if self.ponder_event.wait(timeout=3):
-            self.pondering = False
-            res = self.ponder_result
-            self.ponder_result = None
-            if res is not None:
-                # Echo the PONDER command's id (kept in ponder_req_id), not
-                # this hit's id — the phone matches replies to its reader.
-                res["id"] = self.ponder_req_id if self.ponder_req_id is not None else req_id
-                self.ponder_req_id = None
-                log(f"ponderhit #{req_id}: {res['uci']} depth={res['depth']}")
-                return res
-        # Timeout or EOF: drain whatever came, resync, fail loud.
-        self.pondering = False
-        with self.lock:
-            if not self._sync():
-                try:
-                    self.restart()
-                except Exception:
-                    pass
-        return {"t": "error", "id": req_id,
-                "message": "ponderhit produced nothing (engine resynced)"}
+                if not job.done.wait(2):
+                    self.stop()
+                    return error(req_id, "ponder timeout")
+            self.current = None
+            return job.result or error(req_id, "ponder cancelled")
 
-    def cancel(self):
-        with self.lock:
-            self.pondering = False
-            self.ponder_result = None
-            self.ponder_event.clear()
-            self.ponder_req_id = None
-            self.ponder_update = None
-            try:
-                self._send("stop")
-            except Exception:
-                pass
 
-    def _sniff_reset(self):
-        self._sniff_score = None
-        self._sniff_mate = False
-        self._sniff_depth = 0
-
-    def _sniff_info(self, line):
-        """Fold one ponder-time `info` line into the accumulators (same score
-        discipline as the phone: last pv score wins, mate tracked)."""
-        if self.ponder_fen is None:
+def request_frames(conn, engine):
+    """Bound both the size and time of incomplete lines. Keep split UTF-8 bytes intact."""
+    buf = bytearray()
+    deadline = time.monotonic() + 15
+    while True:
+        job = engine.current
+        wait_until = min(deadline, job.deadline) if job and not job.done.is_set() else deadline
+        remaining = wait_until - time.monotonic()
+        if remaining <= 0 or not select.select([conn], [], [], remaining)[0]:
+            # A completed job no longer constrains this connection's idle timeout.
+            if job and job.done.is_set() and wait_until < deadline:
+                continue
+            raise TimeoutError("session or search timed out")
+        data = conn.recv(4096)
+        if not data:
             return
-        try:
-            d = int(line[len("info depth "):].split()[0])
-            self._sniff_depth = max(self._sniff_depth, d)
-        except (ValueError, IndexError):
-            pass
-        if " score cp " in line and " pv " in line:
-            try:
-                self._sniff_score = int(line.split(" score cp ")[1].split()[0])
-                self._sniff_mate = False
-            except (ValueError, IndexError):
-                pass
-        elif " score mate " in line:
-            try:
-                self._sniff_mate = True
-                self._sniff_score = int(line.split(" score mate ")[1].split()[0]) * 10000
-            except (ValueError, IndexError):
-                pass
-        if " pv " in line and "lowerbound" not in line and "upperbound" not in line:
-            pv = line.split(" pv ", 1)[1].split()
-            if pv and self.ponder_update is not None and self.ponder_fen is not None:
-                self.ponder_update({"t": "ponder_info", "id": self.ponder_req_id,
-                                    "uci": pv[0], "ponder": pv[1] if len(pv) > 1 else None,
-                                    "scoreCp": self._sniff_score, "depth": self._sniff_depth,
-                                    "isMate": self._sniff_mate, "fen": self.ponder_fen})
+        if not buf:
+            deadline = time.monotonic() + 10
+        buf.extend(data)
+        while True:
+            end = buf.find(b"\n")
+            if end < 0:
+                if len(buf) > MAX_FRAME:
+                    raise ValueError("request too large")
+                break
+            if end > MAX_FRAME:
+                raise ValueError("request too large")
+            line = bytes(buf[:end])
+            del buf[:end + 1]
+            if not line.strip():
+                continue
+            yield line
+            deadline = time.monotonic() + (10 if buf else 600)
 
-    def _sniff_bestmove(self, line):
-        """Mid-ponder bestmove (mate found / depth-ponder done): capture it
-        for the ponderhit fast path. Stale lines (not pondering) are dropped."""
-        if not self.pondering or self.ponder_event.is_set() or self.ponder_fen is None:
-            return
-        parts = line.split()
-        uci = parts[1] if len(parts) > 1 else None
-        if not uci:
-            return
-        ponder = line.split(" ponder ", 1)[1].strip() or None if " ponder " in line else None
-        self.ponder_result = {"t": "result", "id": -1, "uci": uci,
-                              "ponder": ponder, "scoreCp": self._sniff_score,
-                              "depth": self._sniff_depth,
-                              "isMate": self._sniff_mate, "fen": self.ponder_fen}
-        self.ponder_event.set()
-
-
-# ---------------------------------------------------------------- server ---
 
 def handle_conn(conn, addr, engine):
     log(f"phone connected: {addr[0]}:{addr[1]}")
-    f = conn.makefile("r", encoding="utf-8", errors="replace")
     send_lock = threading.Lock()
 
-    def respond(result):
+    def respond(obj):
+        line = (json.dumps(obj, separators=(",", ":")) + "\n").encode("utf-8")
         with send_lock:
-            conn.sendall((json.dumps(result) + "\n").encode("utf-8"))
-
-    def disconnected():
-        # A game-end cancellation closes this dedicated connection. Check for
-        # EOF without consuming any next JSON request while Stockfish runs.
-        try:
-            readable, _, _ = select.select([conn], [], [], 0)
-            return bool(readable) and not conn.recv(1, socket.MSG_PEEK)
-        except OSError:
-            return True
+            conn.sendall(line)
 
     try:
-        for raw in f:
-            raw = raw.strip()
-            if not raw:
+        conn.settimeout(3)
+        if conn.family in (socket.AF_INET, socket.AF_INET6):
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        for line in request_frames(conn, engine):
+            try:
+                obj = json.loads(line.decode("utf-8"))
+                if not isinstance(obj, dict) or type(obj.get("id", -1)) is not int:
+                    raise ValueError("invalid command")
+            except (ValueError, RecursionError):
+                respond(error(-1, "invalid JSON request"))
                 continue
-            try:
-                o = json.loads(raw)
-            except json.JSONDecodeError:
-                continue
-            t = o.get("t")
-            rid = o.get("id", -1)
-            try:
-                if t == "analyse":
-                    res = engine.analyse(rid, o.get("fen", ""),
-                                         o.get("movetimeMs", 0) or 0,
-                                         o.get("depth", 0) or 0, disconnected,
-                                         o.get("searchMoves"))
-                elif t == "ponder":
-                    res = engine.ponder(rid, o.get("fen", ""),
-                                        o.get("ponderMove", ""),
-                                        o.get("movetimeMs", 0) or 0,
-                                        o.get("depth", 0) or 0,
-                                        on_update=respond, bounded=o.get("bounded") is True)
-                    if res is None:
-                        continue  # ponder runs; answer comes via ponderhit
-                elif t == "ponderhit":
-                    res = engine.ponderhit(rid)
-                elif t == "stop":
-                    engine.cancel()
-                    res = {"t": "stopped", "id": rid}
-                elif t == "ping":
-                    res = {"t": "pong"}
-                elif t == "info":
-                    res = {"t": "info", "name": engine.engine_name,
-                           "threads": engine.threads, "hash": engine.hash_mb,
-                           "movetime": engine.movetime_ms, "depth": engine.depth}
-                else:
-                    res = {"t": "error", "id": rid,
-                           "message": f"unknown command: {t}"}
-            except ConnectionAbortedError:
-                break
-            except Exception as e:
-                res = {"t": "error", "id": rid, "message": str(e)[:200]}
-            try:
-                respond(res)
-            except OSError:
-                break
+            kind, rid = obj.get("t"), obj.get("id", -1)
+            if kind == "analyse":
+                result = engine.analyse(rid, obj.get("fen"), obj.get("movetimeMs", 0),
+                                        obj.get("depth", 0), search_moves=obj.get("searchMoves"),
+                                        complete=respond, root=obj.get("historyFen"), moves=obj.get("historyMoves"))
+            elif kind == "ponder":
+                bounded = obj.get("bounded") is True
+                result = engine.ponder(
+                    rid, obj.get("fen"), obj.get("ponderMove"),
+                    obj.get("movetimeMs", 0), obj.get("depth", 0),
+                    on_update=respond, bounded=bounded,
+                    complete=respond if bounded and obj.get("autoResult") is True else None,
+                    root=obj.get("historyFen"), moves=obj.get("historyMoves"),
+                )
+            elif kind == "ponderhit":
+                result = engine.ponderhit(rid)
+            elif kind == "stop":
+                engine.cancel()
+                result = {"t": "stopped", "id": rid}
+            elif kind == "ping":
+                result = {"t": "pong"}
+            elif kind == "info":
+                if engine.proc is None:
+                    engine.start()
+                result = {"t": "info", "protocol": 2, "name": engine.engine_name,
+                          "threads": engine.threads, "hash": engine.hash_mb,
+                          "movetime": engine.movetime_ms, "depth": engine.depth}
+            else:
+                result = error(rid, "unknown command")
+            if result is not None:
+                respond(result)
+    except (OSError, ValueError, RuntimeError) as exc:
+        log(f"connection ended: {exc}")
     finally:
+        conn.close()
         engine.stop()
-        f.close()
+
+
+def default_hash():
+    """Respect small PCs and leave headroom for the OS and a second client."""
+    try:
+        if os.name == "nt":
+            import ctypes
+            status = (ctypes.c_ulonglong * 8)()
+            status[0] = ctypes.sizeof(status)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return 512
+            total_mb = status[1] // (1024 * 1024)
+        else:
+            total_mb = os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") // (1024 * 1024)
+    except (OSError, ValueError, AttributeError):
+        return 512
+    return max(64, min(2048, total_mb // 8))
+
+
+def serve(listener, args, binary):
+    active = {}
+    guard = threading.Lock()
+
+    def work(conn, addr):
         try:
+            engine = Engine(binary, args.threads, args.hash, args.movetime, args.depth)
+            handle_conn(conn, addr, engine)
+        finally:
             conn.close()
-        except OSError:
-            pass
-        log(f"phone disconnected: {addr[0]}:{addr[1]}")
+            with guard:
+                active.pop(conn, None)
+
+    try:
+        while True:
+            conn, addr = listener.accept()
+            if args.allow_client and addr[0] not in args.allow_client:
+                conn.close()
+                continue
+            with guard:
+                if len(active) >= args.max_clients:
+                    conn.close()
+                    continue
+                worker = threading.Thread(target=work, args=(conn, addr), daemon=True)
+                active[conn] = worker
+                worker.start()
+    except KeyboardInterrupt:
+        log("shutting down...")
+    finally:
+        with guard:
+            workers = list(active.items())
+        for conn, _ in workers:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        for _, worker in workers:
+            worker.join(timeout=4)
 
 
 def main():
     ap = argparse.ArgumentParser(description="ChessPilot-PC desktop engine")
     ap.add_argument("--host", default="0.0.0.0")
     ap.add_argument("--port", type=int, default=41718)
-    ap.add_argument("--engine", default=None, help="stockfish binary path")
-    ap.add_argument("--threads", type=int, default=16)
-    ap.add_argument("--hash", type=int, default=2048, help="MB")
-    ap.add_argument("--movetime", type=int, default=3000, help="ms per move")
-    ap.add_argument("--depth", type=int, default=0,
-                    help="fixed depth (0 = time-based)")
-    ap.add_argument("--selftest", action="store_true",
-                    help="startpos smoke test, then exit")
-    a = ap.parse_args()
-
-    binary = ensure_engine(a.engine)
-    if a.selftest:
-        engine = Engine(binary, a.threads, a.hash, a.movetime, a.depth)
-        engine.start()
-        startpos = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
-        # Temporarily shorten the budget for the smoke test.
-        engine.movetime_ms = min(engine.movetime_ms, 1000)
-        res = engine.analyse(1, startpos)
-        print(json.dumps(res, ensure_ascii=False))
-        engine.stop()
-        ok = isinstance(res, dict) and res.get("t") == "result"
-        sys.exit(0 if ok else 1)
-
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    try:
-        srv.bind((a.host, a.port))
-    except OSError as e:
-        sys.exit(f"bind {a.host}:{a.port} failed ({e}): port in use?")
-    srv.listen(4)
-    log(f"listening on {a.host}:{a.port} — enter this IP:port in the "
-        f"ChessPilot app (backend settings). Ctrl+C to stop.")
-    engines = set()
-    engines_lock = threading.Lock()
-
-    def serve(conn, addr):
-        # Main analysis and pondering use separate phone connections. Sharing
-        # a single process here allowed one connection to stop the other's job.
-        engine = Engine(binary, a.threads, a.hash, a.movetime, a.depth)
-        with engines_lock:
-            engines.add(engine)
+    ap.add_argument("--engine", help="stockfish binary path")
+    ap.add_argument("--threads", type=int, default=min(16, max(1, (os.cpu_count() or 4) - 2)))
+    ap.add_argument("--hash", type=int, default=default_hash(), help="MB per engine")
+    ap.add_argument("--movetime", type=int, default=3000, help="default ms per move")
+    ap.add_argument("--depth", type=int, default=0, help="default fixed depth (0 = time-based)")
+    ap.add_argument("--max-clients", type=int, default=2, help="maximum concurrent connections")
+    ap.add_argument("--allow-client", action="append", help="allow only this phone IPv4 address (repeatable)")
+    ap.add_argument("--selftest", action="store_true", help="startpos smoke test, then exit")
+    args = ap.parse_args()
+    for name, low, high in (("threads", 1, 512), ("hash", 1, 1048576), ("movetime", 1, MAX_MOVETIME),
+                            ("depth", 0, MAX_DEPTH), ("port", 1, 65535), ("max_clients", 1, 32)):
+        if not low <= getattr(args, name) <= high:
+            ap.error(f"{name} must be in {low}..{high}")
+    binary = ensure_engine(args.engine)
+    if args.selftest:
+        engine = Engine(binary, args.threads, args.hash, args.movetime, args.depth)
         try:
-            engine.start()
-            handle_conn(conn, addr, engine)
-        except Exception as exc:
-            log(f"connection failed: {exc}")
+            start = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
+            res = engine.analyse(1, start, min(args.movetime, 1000))
+            print(json.dumps(res))
+            return 0 if res.get("t") == "result" else 1
         finally:
             engine.stop()
-            conn.close()
-            with engines_lock:
-                engines.discard(engine)
-    try:
-        while True:
-            conn, addr = srv.accept()
-            threading.Thread(target=serve, args=(conn, addr),
-                             daemon=True).start()
-    except KeyboardInterrupt:
-        log("shutting down...")
-    finally:
-        with engines_lock:
-            for engine in engines:
-                engine.stop()
-
-
-def _ponder_sniffer(engine, stop_event):
-    """Fold ponder-time engine output into the fast-path result.
-
-    Polls gently (20 Hz) and only while a ponder job is open without a result
-    yet; info lines accumulate score/depth, a bestmove completes the result.
-    Everything else (readyok, stray chatter) is dropped — the next _sync()
-    drains to a clean readyok anyway, so nothing stale survives.
-    """
-    while not stop_event.is_set():
-        time.sleep(0.02)
-        # Check state and consume under the same lock used by sync/cancel.
-        # Drain a batch so info cannot queue up behind a 20-Hz single-line poll.
-        with engine.lock:
-            if stop_event.is_set():
-                break
-            if not engine.pondering or engine.syncing or engine.ponder_event.is_set():
-                continue
-            for _ in range(128):
-                try:
-                    line = engine.lines.get_nowait()
-                except queue.Empty:
-                    break
-                if line is None:
-                    engine.ponder_event.set()
-                    break
-                if line.startswith("Fen: "):
-                    engine.ponder_fen = line[len("Fen: "):].strip()
-                elif line.startswith("info depth "):
-                    try:
-                        engine._sniff_info(line)
-                    except OSError:
-                        engine.ponder_update = None
-                elif line.startswith("bestmove"):
-                    engine._sniff_bestmove(line)
-                    if engine.ponder_event.is_set():
-                        break
-        # else: readyok/stray — drop (sync drains explicitly).
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            listener.bind((args.host, args.port))
+        except OSError as exc:
+            sys.exit(f"bind {args.host}:{args.port} failed: {exc}")
+        listener.listen(args.max_clients)
+        log(f"listening on {args.host}:{args.port} (trusted LAN only, max {args.max_clients} clients)")
+        log(f"per client: {args.threads} threads, {args.hash} MB hash. Ctrl+C to stop.")
+        serve(listener, args, binary)
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

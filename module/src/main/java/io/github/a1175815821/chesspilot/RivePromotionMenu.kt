@@ -33,22 +33,39 @@ internal class RivePromotionMenu(private val dbPieceIndices: Map<*, *>?) {
         val pieces = property(bindings, "getListProperty", "pieces") ?: return null
         val pawn = pieces.javaClass.getMethod("get", Int::class.javaPrimitiveType).invoke(pieces, index) ?: return null
         val open = property(pawn, "getBooleanProperty", "promotion_in_progress_db_bool") ?: return null
-        if (Reflect.callMethod(open, "getValue") != true) return null
+        if (currentValue(open) != true) return null
         // The board owns a separate popup. Completing the pawn alone changes the
         // piece but leaves this column set and the popup intercepting the next tap.
         val popup = property(bindings, "getNumberProperty", "promoting_column_db_num") ?: return null
-        fun popupColumn() = (Reflect.callMethod(popup, "getValue") as? Number)?.toFloat()
+        fun popupColumn() = (currentValue(popup) as? Number)?.toFloat()
         if (popupColumn() != column.toFloat()) return null
         val pick = property(bindings, "getNumberProperty", "promoting_piece_type_db_num") ?: return null
         val complete = property(pawn, "getTriggerProperty", "complete_promotion_db_trig") ?: return null
         val setValue = pick.javaClass.getMethod("setValue", Any::class.java)
-        return Choice.DataBound { piece ->
-            setValue.invoke(pick, piece.toFloat())
-            Reflect.callMethod(complete, "trigger")
-            // Mirror the button's reset without emitting a second promoted event.
-            // A native callback may already have dismissed or replaced this menu.
-            if (popupColumn() == column.toFloat()) setValue.invoke(popup, 0f)
+        return Choice.DataBound finish@{ piece ->
+            // The controller's choice and reset callbacks can also update the
+            // renderer. Do not overwrite a different menu's piece or column.
+            val owner = popupColumn()
+            if (owner != 0f && owner != column.toFloat()) return@finish
+            try {
+                setValue.invoke(pick, piece.toFloat())
+                Reflect.callMethod(complete, "trigger")
+            } finally {
+                // Only release this popup. Never replay the promotion event.
+                if (popupColumn() == column.toFloat()) setValue.invoke(popup, 0f)
+            }
         }
+    }
+
+    /** Android Rive returns the flow's last value. Its normal frame poll
+     * refreshes that value under the file lock before notifying observers. */
+    private fun currentValue(property: Any): Any? {
+        try {
+            Reflect.callMethod(property, "pollChanges\$kotlin_release")
+        } catch (_: NoSuchMethodException) {
+            // Other runtime versions expose only the ordinary property getter.
+        }
+        return Reflect.callMethod(property, "getValue")
     }
 
     private fun property(model: Any, name: String, path: String): Any? =

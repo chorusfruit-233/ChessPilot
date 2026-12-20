@@ -2,327 +2,225 @@ package com.chessassist.engine
 
 import android.util.Log
 import com.chessassist.BridgeSettings
-import java.io.BufferedReader
-import java.io.InputStreamReader
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
-import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
+import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * PC remote engine over LAN TCP (see pc/pc_engine.py in this repo).
- *
- * Mirrors [StockfishClient]'s stream discipline EXACTLY, because EngineLoop
- * depends on it: at most one reader at a time (analyse XOR ponder),
- * signal/stop calls only ever WRITE, and a hit-path result flows back through
- * the ponder reader thread (the finalization request itself reads nothing — two
- * concurrent readers on one socket was the original ponder saga; never again).
- *
- * Think shape (movetime/depth) rides in each request and the server honors
- * it — the phone's REMOTE sliders drive the PC engine; the script's
- * --movetime/--depth are only defaults for clients that omit them. Threads/
- * hash stay server-side (they need a process restart). Timeouts size off the
- * largest of request/server/depth-lane budgets.
- *
- * No auto-reconnect here by design: fail fast (dead flag), EngineLoop's auto
- * backend owns the fallback-to-local + retry strategy.
+ * One connection per game. The search owner writes commands and consumes
+ * replies in order. Other threads may wake or close it, but never touch UCI
+ * state or send an unscoped stop against a subsequent search.
  */
-class RemoteEngineClient : EngineClient {
-
-    companion object {
-        private const val TAG = "RemoteEngine"
-        private const val CONNECT_TIMEOUT_MS = 3000
-        private const val ANALYSE_GRACE_MS = 12_000L
-        private const val MAX_CONSEC_TIMEOUTS = 2
-        private const val PONDER_POLL_MS = 200
-        private const val PONDER_REPLY_MS = 4000L
-    }
-
-    @Volatile private var sock: Socket? = null
-    @Volatile private var reader: BufferedReader? = null
-    private val writeLock = Any()
-    private val dead = AtomicBoolean(false)
+internal class RemoteEngineClient : EngineClient {
+    private val owner = Any()
+    private val connection = AtomicReference<Socket?>()
+    private val activePonder = AtomicReference<AtomicBoolean?>()
+    @Volatile private var replies: EngineReplies? = null
+    @Volatile private var retired = false
     private var reqId = 0
-    private var consecTimeouts = 0
-    private var ponderActive = false // guarded by writeLock
-    @Volatile private var ponderReplyDeadline = Long.MAX_VALUE
+    private var protocol = 1
 
     @Volatile override var loadedNnue: String? = null
         private set
-    @Volatile override var lastThreads: Int = 0
+    @Volatile override var lastThreads = 0
         private set
-    @Volatile override var lastHashMb: Int = 0
+    @Volatile override var lastHashMb = 0
         private set
-    @Volatile override var lastBerserk: Boolean = false
+    override val lastBerserk = false
+    @Volatile var lastRttMs = 0L
         private set
-
-    /** Server movetime (authoritative) + last measured RTT, for status/UI. */
-    @Volatile var serverMovetimeMs: Long = 3000L
-        private set
-    @Volatile var lastRttMs: Long = -1L
+    @Volatile var reconnectAfterCancel = false
         private set
 
-    override fun isRunning(): Boolean =
-        !dead.get() && sock?.let { it.isConnected && !it.isClosed } == true
+    override fun isRunning() = connection.get()?.isClosed == false && replies?.open == true
 
-    private fun markDead() {
-        if (dead.compareAndSet(false, true)) {
-            Log.w(TAG, "connection marked dead")
-        }
-        try { sock?.close() } catch (_: Throwable) {}
-    }
-
-    /** Connect + info/ping handshake; throws on failure (caller falls back). */
-    override fun start() {
+    override fun start() = synchronized(owner) {
         val host = BridgeSettings.pcHost.trim()
-        require(host.isNotEmpty()) { "未设置电脑IP（高级设置→算力后端）" }
-        val port = BridgeSettings.pcPort
-        val s = Socket()
+        require(host.isNotEmpty()) { "未设置电脑 IP" }
+        check(!retired && connection.get() == null) { "Remote engine is retired or already started" }
+        val socket = Socket()
+        connection.set(socket)
         try {
-            s.tcpNoDelay = true
-            s.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
-            s.soTimeout = PONDER_POLL_MS
-            sock = s
-            reader = BufferedReader(InputStreamReader(s.getInputStream(), Charsets.UTF_8))
-        } catch (t: Throwable) {
-            try { s.close() } catch (_: Throwable) {}
-            throw IllegalStateException("连接 $host:$port 失败（同WiFi？IP变了？脚本没跑？）: ${t.message?.take(80)}")
-        }
-        try {
-            val info = transact(JSONObject().apply { put("t", "info") }, 5000L)
-                ?: throw IllegalStateException("info 无应答")
-            loadedNnue = "remote " + info.optString("name", "?")
+            check(!retired) { "Remote engine stopped during startup" }
+            socket.tcpNoDelay = true
+            socket.keepAlive = true
+            socket.connect(InetSocketAddress(host, BridgeSettings.pcPort), 2500)
+            val stream = EngineReplies(socket.getInputStream(), "pc-engine-output") {
+                try { socket.close() } catch (_: IOException) {}
+            }
+            replies = stream
+            send(JSONObject().put("t", "info"))
+            val info = receive(stream, after(5500)) ?: throw IOException("电脑引擎启动超时")
+            check(info.optString("t", "info") == "info" && info.has("name")) { "无效的引擎信息" }
+            protocol = info.optInt("protocol", 1)
+            loadedNnue = "remote " + info.optString("name", "?").take(100)
             lastThreads = info.optInt("threads", 0)
             lastHashMb = info.optInt("hash", 0)
-            lastBerserk = false
-            serverMovetimeMs = info.optLong("movetime", 3000L).coerceIn(500L, 60_000L)
-            val t0 = System.currentTimeMillis()
-            transact(JSONObject().apply { put("t", "ping") }, 5000L)
-                ?: throw IllegalStateException("ping 无应答")
-            lastRttMs = System.currentTimeMillis() - t0
-        } catch (t: Throwable) {
-            markDead()
-            if (t is IllegalStateException) throw t
-            throw IllegalStateException("握手失败: ${t.message?.take(80)}")
+            val start = System.nanoTime()
+            send(JSONObject().put("t", "ping"))
+            check(receive(stream, after(2000))?.optString("t") == "pong") { "电脑引擎未响应" }
+            lastRttMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+            reconnectAfterCancel = false
+        } catch (failure: Throwable) {
+            stop()
+            throw failure
         }
-        Log.i(TAG, "remote up: $loadedNnue (${lastThreads}线 ${lastHashMb}MB, rtt=${lastRttMs}ms)")
     }
 
     override fun stop() {
-        dead.set(true)
-        try { sock?.close() } catch (_: Throwable) {}
-        sock = null
-        reader = null
+        retired = true
+        val socket = connection.getAndSet(null)
+        replies?.abort()
+        try { socket?.close() } catch (_: IOException) {}
     }
 
-    // ------------------------------------------------------------ protocol
-
-    private fun send(obj: JSONObject) {
-        val s = sock ?: throw IllegalStateException("not connected")
-        val bytes = (obj.toString() + "\n").toByteArray(Charsets.UTF_8)
-        synchronized(writeLock) {
-            s.getOutputStream().write(bytes)
-            s.getOutputStream().flush()
-        }
+    private fun send(request: JSONObject) {
+        val output = connection.get()?.getOutputStream() ?: throw IOException("未连接")
+        output.write((request.toString() + "\n").toByteArray(Charsets.UTF_8))
+        output.flush()
     }
 
-    /**
-     * One request + one reply (start/test only — never on the shared reader
-     * paths). Throws on EOF/IO (marks dead); null only on clean timeout.
-     */
-    private fun transact(obj: JSONObject, timeoutMs: Long): JSONObject? {
-        send(obj)
-        val r = reader ?: throw IllegalStateException("not connected")
-        val end = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < end) {
-            val line = try {
-                r.readLine()
-            } catch (e: SocketTimeoutException) {
-                continue
-            } ?: throw IllegalStateException("连接已断开")
-            val o = try {
-                JSONObject(line)
-            } catch (_: Throwable) {
-                continue
-            }
-            return o
-        }
-        return null
+    private fun receive(stream: EngineReplies, deadline: Long): JSONObject? {
+        val line = stream.next(deadline) ?: return null
+        return if (line.isEmpty()) JSONObject() else JSONObject(line)
     }
 
-    /**
-     * Blocking line read that throws on EOF/IO (marks dead) and returns null
-     * on each poll tick so the caller can check flags/deadlines.
-     */
-    private fun nextLine(): String? {
-        val r = reader ?: throw IllegalStateException("not connected")
-        return try {
-            r.readLine() ?: throw IllegalStateException("连接已断开")
-        } catch (e: SocketTimeoutException) {
-            null
-        } catch (t: Throwable) {
-            markDead()
-            throw t
-        }
-    }
-
-    private fun resultOf(o: JSONObject): BestMove? {
-        if (o.optString("t") !in listOf("result", "ponder_info")) return null
-        val uci = o.optString("uci").ifEmpty { null } ?: return null
+    private fun result(obj: JSONObject): BestMove? {
+        val move = obj.optString("uci")
+        if (move != "(none)" && !PositionRules.isMove(move)) return null
+        fun number(key: String) = obj.optLong(key, -1).takeIf { it >= 0 }
         return BestMove(
-            uci = uci,
-            ponder = o.optString("ponder").ifEmpty { null },
-            scoreCp = if (o.isNull("scoreCp")) null else o.optInt("scoreCp"),
-            depth = o.optInt("depth", 0),
-            isMate = o.optBoolean("isMate", false),
-            positionFen = o.optString("fen").takeIf { !o.isNull("fen") && it.isNotEmpty() },
+            uci = move,
+            ponder = obj.optString("ponder").takeIf(PositionRules::isMove),
+            scoreCp = if (obj.isNull("scoreCp")) null else obj.optInt("scoreCp"),
+            depth = obj.optInt("depth", 0).coerceIn(0, 256),
+            isMate = obj.optBoolean("isMate", false),
+            positionFen = obj.optString("fen").takeIf { !obj.isNull("fen") && it.length in 20..110 },
+            stats = SearchStats(number("timeMs"), number("nps"), number("nodes")),
         )
     }
 
-    // ------------------------------------------------------- EngineClient
+    override fun analyse(
+        fen: String, movetimeMs: Long, depth: Int, searchMoves: List<String>, cancelled: AtomicBoolean,
+        history: PlayedLine?,
+    ) = search(fen, movetimeMs, depth, searchMoves, null, cancelled, history, null)
 
-    override fun analyse(fen: String, movetimeMs: Long, depth: Int, searchMoves: List<String>): BestMove? {
-        if (!isRunning()) return null
-        // Light shape check (server re-checks strictly): never waste a
-        // round-trip + server movetime on junk.
-        if (fen.trim().split(Regex("\\s+")).size != 6) {
-            Log.w(TAG, "refusing malformed FEN: ${fen.take(80)}")
-            return null
-        }
+    override fun ponder(
+        fen: String, ponderMove: String, movetimeMs: Long, depth: Int, stopFlag: AtomicBoolean,
+        history: PlayedLine?, onUpdate: (BestMove) -> Unit,
+    ) = search(fen, movetimeMs, depth, emptyList(), ponderMove, stopFlag, history, onUpdate)
+
+    private fun search(
+        fen: String, movetimeMs: Long, depth: Int, moves: List<String>, prediction: String?,
+        cancelled: AtomicBoolean, history: PlayedLine?, update: ((BestMove) -> Unit)?,
+    ): BestMove? = synchronized(owner) {
+        val stream = replies ?: return null
+        if (!isRunning() || cancelled.get() || !validSearch(fen, movetimeMs, depth, moves, prediction)) return null
         val id = ++reqId
+        if (prediction != null) activePonder.set(cancelled)
         try {
             send(JSONObject().apply {
-                put("t", "analyse")
-                if (searchMoves.isNotEmpty()) put("searchMoves", org.json.JSONArray(searchMoves))
+                put("t", if (prediction == null) "analyse" else "ponder")
                 put("id", id)
                 put("fen", fen)
                 put("movetimeMs", movetimeMs)
                 put("depth", depth)
-            })
-        } catch (_: Throwable) {
-            markDead()
-            return null
-        }
-        // Timeout covers whatever the server actually thinks: the phone's
-        // remote sliders ride along in the request and the server honors
-        // them (its --movetime/--depth are only defaults now). Fixed-depth
-        // searches are unbounded in time — give them a wide but finite lane.
-        val effective = maxOf(movetimeMs, serverMovetimeMs, if (depth > 0) 45_000L else 0L)
-        val budget = effective + ANALYSE_GRACE_MS
-        val deadline = System.currentTimeMillis() + budget
-        try {
-            while (System.currentTimeMillis() < deadline) {
-                val line = nextLine() ?: continue
-                val o = try {
-                    JSONObject(line)
-                } catch (_: Throwable) {
-                    continue
+                if (protocol >= 2 && history?.fen == fen) {
+                    put("historyFen", history.root)
+                    put("historyMoves", JSONArray(history.moves))
                 }
-                // Stale lines (stopped-ponder acks, late answers to older ids
-                // after a timeout retry) are skipped, never trusted.
-                if (o.optString("t") == "error") {
-                    Log.w(TAG, "analyse #${id}: server error: ${o.optString("message").take(100)}")
-                    return null
-                }
-                if (o.optString("t") != "result") continue
-                if (o.has("id") && o.optInt("id", id) != id) continue
-                consecTimeouts = 0
-                return resultOf(o)
-            }
-        } catch (_: Throwable) {
-            return null // nextLine already marked dead
-        }
-        // Timeout (not IO death): the server may just be slow, but two in a
-        // row means something is wrong — go dead so the loop fails over to
-        // local instead of stalling the game in timeout cycles.
-        if (++consecTimeouts >= MAX_CONSEC_TIMEOUTS) {
-            Log.w(TAG, "analyse #${id}: $MAX_CONSEC_TIMEOUTS consecutive timeouts, failing over")
-            markDead()
-        } else {
-            Log.w(TAG, "analyse #${id}: timeout (${budget}ms), retrying once")
-        }
-        return null
-    }
-
-    override fun ponder(
-        fen: String, ponderMove: String, movetimeMs: Long, depth: Int,
-        stopFlag: AtomicBoolean, onUpdate: (BestMove) -> Unit,
-    ): BestMove? {
-        if (!isRunning()) return null
-        val id = try {
-            synchronized(writeLock) {
-                if (stopFlag.get()) return null
-                val request = ++reqId
-                send(JSONObject().apply {
-                    put("t", "ponder")
-                    put("id", request)
-                    put("fen", fen)
-                    put("ponderMove", ponderMove)
-                    put("movetimeMs", movetimeMs)
-                    put("depth", depth)
+                if (moves.isNotEmpty()) put("searchMoves", JSONArray(moves))
+                if (prediction != null) {
+                    put("ponderMove", prediction)
                     put("bounded", true)
-                })
-                ponderActive = true
-                ponderReplyDeadline = Long.MAX_VALUE
-                request
-            }
-        } catch (_: Throwable) {
-            markDead()
-            return null
-        }
-        // Older servers ignore "bounded". Finalizing over the existing
-        // protocol enforces the budget there and also retrieves the final PV.
-        val budget = if (depth > 0) PonderSession.SEARCH_TIMEOUT_MS else movetimeMs
-        val limitAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(budget)
-        try {
-            while (!stopFlag.get() && isRunning() && System.nanoTime() < ponderReplyDeadline) {
-                if (System.nanoTime() >= limitAt) finishPonder()
-                val line = nextLine() ?: continue
-                val o = try {
-                    JSONObject(line)
-                } catch (_: Throwable) {
-                    continue
+                    if (protocol >= 2) put("autoResult", true)
                 }
-                // Stale lines (late answers to older ids) are skipped like analyse.
-                if (o.optString("t") == "ponder_info") {
-                    if (o.optInt("id", -1) != id) continue
-                    val best = resultOf(o) ?: continue
-                    onUpdate(best)
-                    if (depth > 0 && best.depth >= depth) finishPonder()
-                } else if (o.optString("t") == "result") {
-                    if (o.has("id") && o.optInt("id", id) != id) continue
-                    synchronized(writeLock) { ponderActive = false }
-                    return resultOf(o)
-                }
-                if (o.optString("t") == "error") {
-                    Log.w(TAG, "ponder #${id}: server error: ${o.optString("message").take(100)}")
-                    return null
-                }
-            }
-        } catch (_: Throwable) {
-            return null // nextLine already marked dead
+            })
+            collect(stream, id, movetimeMs, depth, cancelled, update)
+        } catch (e: Exception) {
+            reconnectAfterCancel = cancelled.get()
+            if (!reconnectAfterCancel) Log.w("RemoteEngine", "Remote request failed", e)
+            stop()
+            if (e is InterruptedException) Thread.currentThread().interrupt()
+            null
         } finally {
-            stopPonder()
+            if (prediction != null) activePonder.compareAndSet(cancelled, null)
         }
-        return null
     }
 
-    /** Retrieve the final reply after the search reaches its limit. */
-    private fun finishPonder() {
-        synchronized(writeLock) {
-            if (!ponderActive || ponderReplyDeadline != Long.MAX_VALUE) return
-            ponderReplyDeadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(PONDER_REPLY_MS)
-            try { send(JSONObject().apply { put("t", "ponderhit"); put("id", ++reqId) }) } catch (_: Throwable) { markDead() }
+    private fun collect(
+        stream: EngineReplies, id: Int, moveMs: Long, depth: Int,
+        cancelled: AtomicBoolean, update: ((BestMove) -> Unit)?,
+    ): BestMove? {
+        val ponder = update != null
+        val budget = if (depth > 0) PonderSession.SEARCH_TIMEOUT_MS else moveMs
+        // Protocol 1 requires the phone to request the final result. Protocol 2
+        // sends it after Stockfish stops naturally, without a round trip.
+        var needsHit = ponder && protocol < 2
+        var deadline = after(if (needsHit) budget else budget + RESPONSE_GRACE_MS)
+        var depthReached = false
+        while (true) {
+            if (cancelled.get()) {
+                if (!ponder && protocol < 2) {
+                    // Older servers cannot read commands during a foreground search.
+                    reconnectAfterCancel = true
+                    stop()
+                } else drainCancelled(stream)
+                return null
+            }
+            if (needsHit && (depthReached || System.nanoTime() - deadline >= 0)) {
+                send(JSONObject().put("t", "ponderhit").put("id", ++reqId))
+                needsHit = false
+                deadline = after(RESPONSE_GRACE_MS)
+            }
+            val frame = receive(stream, deadline)
+            if (frame == null) {
+                if (needsHit) continue
+                throw IOException("电脑搜索超时")
+            }
+            val kind = frame.optString("t")
+            if (kind.isEmpty()) continue
+            if (frame.optInt("id", -1) != id) continue
+            when (kind) {
+                "error" -> throw IOException(frame.optString("message").take(160))
+                "result" -> return if (cancelled.get()) null else result(frame)
+                "ponder_info" -> if (update != null && !cancelled.get()) {
+                    val preview = result(frame) ?: continue
+                    update(preview)
+                    if (depth > 0 && preview.depth >= depth) depthReached = true
+                }
+            }
+        }
+    }
+
+    /** Acknowledgement orders both queued PVs and a late final result before reuse. */
+    private fun drainCancelled(stream: EngineReplies) {
+        val id = ++reqId
+        send(JSONObject().put("t", "stop").put("id", id))
+        val end = after(850)
+        while (true) {
+            val frame = receive(stream, end) ?: throw IOException("停止远程搜索超时")
+            if (frame.optString("t") == "stopped" && frame.optInt("id", -1) == id) return
         }
     }
 
     override fun stopPonder() {
-        synchronized(writeLock) {
-            if (!ponderActive) return
-            ponderActive = false
-            try { send(JSONObject().apply { put("t", "stop"); put("id", ++reqId) }) } catch (_: Throwable) { markDead() }
-        }
+        activePonder.get()?.set(true)
+        wakeReader()
+    }
+
+    override fun wakeReader() {
+        replies?.wake()
+    }
+
+    private fun after(ms: Long) = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(ms)
+
+    private companion object {
+        const val RESPONSE_GRACE_MS = 4000L
     }
 }

@@ -5,46 +5,28 @@ import android.content.ContentValues
 import android.database.Cursor
 import android.database.MatrixCursor
 import android.net.Uri
+import android.os.Binder
+import android.os.Process
 import com.chessassist.engine.EngineLoop
 
 /**
- * Cross-process bridge between the LSPosed hook (running inside com.duolingo) and the
- * companion app (running Stockfish). ContentProvider `call()` transport:
- *
- *   hook → "position"  : publish new position (fen, userColor, turnColor, move history)
- *   hook → "ack"       : hook confirms the arrow was drawn
- *   app  ← "fen"       : hook asks for the current FEN (used after process restart)
- *
- * NOTE: live traffic goes over loopback TCP (BridgeServer), NOT here. Duolingo cannot
- * resolve this authority on Android 11+ (package visibility), so this provider is
- * diagnostics-only (adb shell) since the v2 bridge.
- *
- * Security note: exported because the hook runs inside com.duolingo's uid. The payload
- * is non-sensitive (FEN + moves). A signature-level permission would block the hook
- * (different signer), so instead we allowlist caller packages at runtime: only
- * com.duolingo (hook side) and our own package may use the bridge.
+ * ADB diagnostics only. Android checks the DUMP permission at the provider
+ * boundary. Also verify the UID for call(), where the provider is responsible
+ * for checking permissions. Live traffic uses the loopback bridge exclusively.
  */
 class BridgeProvider : ContentProvider() {
 
     companion object {
         // com.android.shell (adb) is intentionally allowed: shell already has full
         // device control, and this keeps field diagnostics (`content call`) working.
-        private val ALLOWED_CALLERS = setOf("com.duolingo", "com.chessassist", "com.android.shell")
+        private const val SHELL_UID = 2000
     }
 
     override fun onCreate(): Boolean = true
 
     private fun isCallerAllowed(): Boolean {
-        val caller = try {
-            callingPackage
-        } catch (_: Throwable) {
-            null
-        }
-        // callingPackage is null for our own in-process calls (activity/service):
-        // always allow those; otherwise enforce the allowlist so random apps on
-        // the device can't spam positions (battery DoS) or steal bestmoves.
-        if (caller == null) return true
-        return caller in ALLOWED_CALLERS
+        val uid = Binder.getCallingUid()
+        return uid == Process.myUid() || uid == SHELL_UID || uid == 0
     }
 
     override fun call(method: String, arg: String?, extras: android.os.Bundle?): android.os.Bundle? {
@@ -87,7 +69,7 @@ class BridgeProvider : ContentProvider() {
         val posAgo = EngineLoop.lastPositionAt.let { if (it <= 0) -1 else (now - it) / 1000 }
         val cursor = MatrixCursor(arrayOf("fen", "loopAgoSec", "posAgoSec", "engine", "spin"))
         cursor.addRow(
-            arrayOf(
+            arrayOf<Any?>(
                 EngineLoop.currentFen, loopAgo, posAgo, EngineLoop.engineState,
                 if (OverlayManager.isSpinning()) 1 else 0
             )

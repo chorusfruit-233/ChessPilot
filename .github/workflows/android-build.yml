@@ -63,7 +63,15 @@ jobs:
             '1a298aa575a085434d29027978dc36867fe9c5bcea9376654b7a8eba1e52dfc2' \
             "app/src/main/cpp/stockfish/src/$NET" | sha256sum --check
 
-      - name: Build APK, run Kotlin tests and lint
+      - name: Build the native engine and run PC regression tests
+        shell: bash
+        run: |
+          make -C app/src/main/cpp/stockfish/src -j2 build ARCH=x86-64
+          export STOCKFISH_BIN="$GITHUB_WORKSPACE/app/src/main/cpp/stockfish/src/stockfish"
+          echo "STOCKFISH_BIN=$STOCKFISH_BIN" >> "$GITHUB_ENV"
+          python3 -m unittest discover -s pc -v
+
+      - name: Build APK, run Kotlin tests against Stockfish and lint
         run: >-
           ./gradlew :app:assembleRelease :app:testDebugUnitTest
           :module:testDebugUnitTest :app:lintRelease
@@ -75,19 +83,15 @@ jobs:
           app/build/outputs/apk/release/app-release-unsigned.apk
           --nnue "app/src/main/cpp/stockfish/src/$NET"
 
-      - name: Run mapping regression tests
+      - name: Verify mappings and chess rules
         shell: bash
         run: |
           python3 -m venv "$RUNNER_TEMP/remap-venv"
-          "$RUNNER_TEMP/remap-venv/bin/pip" install 'androguard==3.3.5'
+          "$RUNNER_TEMP/remap-venv/bin/pip" install 'androguard==3.3.5' 'chess==1.11.2'
           "$RUNNER_TEMP/remap-venv/bin/python" -m unittest discover -s tools -v
-
-      - name: Run regression tests with real Stockfish
-        shell: bash
-        run: |
-          make -C app/src/main/cpp/stockfish/src -j2 build ARCH=x86-64
-          STOCKFISH_BIN="$GITHUB_WORKSPACE/app/src/main/cpp/stockfish/src/stockfish" \
-            python3 -m unittest discover -s pc -v
+          "$RUNNER_TEMP/remap-venv/bin/python" tools/benchmarks/generate_positions.py "$RUNNER_TEMP/positions.tsv"
+          ./gradlew --max-workers=2 --console=plain -I tools/benchmarks/pipeline.init.gradle \
+            :app:verifyPositions -PpilotPositions="$RUNNER_TEMP/positions.tsv"
 
       - name: Package APK, matching source and build provenance
         run: python3 tools/ci_package.py --output dist/github

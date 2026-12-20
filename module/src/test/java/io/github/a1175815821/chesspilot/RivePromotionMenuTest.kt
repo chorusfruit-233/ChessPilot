@@ -9,9 +9,17 @@ class RivePromotionMenuTest {
     class Switch(var value: Boolean = false)
     class Trigger {
         var count = 0
-        fun trigger() { count++ }
+        var onFire: () -> Unit = {}
+        fun trigger() { count++; onFire() }
     }
-    class NumberProperty(var value: Any = 0f)
+    class NumberProperty(var value: Any = 0f) {
+        // Android keeps a flow of the last value until the next render polls it.
+        var queued: Float? = null
+        fun `pollChanges$kotlin_release`() {
+            queued?.let { value = it }
+            queued = null
+        }
+    }
 
     class Pawn {
         val open = Switch()
@@ -62,6 +70,42 @@ class RivePromotionMenuTest {
         choice.select()
         assertEquals(listOf("promote_trigger_n" to "W_P_2"), view.queued)
         assertNull(menu.choice(view, "W_P_1", 'n', 2))
+    }
+
+    @Test fun closeRefreshesCachedColumnsAndNeverDismissesAReplacementMenu() {
+        val bindings = Bindings()
+        val view = View(bindings)
+        val menu = RivePromotionMenu(mapOf("W_P_2" to 1))
+        val pawn = bindings.pawns[1]
+        pawn.open.value = true
+        bindings.popup.queued = 2f
+        val choice = menu.choice(view, "W_P_2", 'n', 2) as RivePromotionMenu.Choice.DataBound
+        pawn.complete.onFire = { bindings.popup.queued = 5f }
+        choice.finish(2)
+        assertEquals(5f, bindings.popup.value)
+        assertEquals(1, pawn.complete.count)
+        bindings.popup.value = 2f
+        val replaced = menu.choice(view, "W_P_2", 'n', 2) as RivePromotionMenu.Choice.DataBound
+        bindings.popup.queued = 6f
+        replaced.finish(3)
+        assertEquals(6f, bindings.popup.value)
+        assertEquals(2f, bindings.choice.value)
+        assertEquals(1, pawn.complete.count)
+    }
+
+    @Test fun failedCompletionStillReleasesTheSelectedColumnOnce() {
+        val bindings = Bindings()
+        val pawn = bindings.pawns.first()
+        pawn.open.value = true
+        bindings.popup.value = 8f
+        pawn.complete.onFire = { error("renderer interrupted after accepting the piece") }
+        val menu = RivePromotionMenu(mapOf("B_P_1" to 0))
+        val choice = menu.choice(View(bindings), "B_P_1", 'r', 8) as RivePromotionMenu.Choice.DataBound
+        val failure = runCatching { choice.finish(3) }.exceptionOrNull()
+        assertEquals(java.lang.reflect.InvocationTargetException::class.java, failure?.javaClass)
+        assertEquals(3f, bindings.choice.value)
+        assertEquals(0f, bindings.popup.value)
+        assertEquals(1, pawn.complete.count)
     }
 
     @Test fun dataBindingDismissesOnlyTheOpenedPawnMenuAndKeepsItsPieceValue() {
