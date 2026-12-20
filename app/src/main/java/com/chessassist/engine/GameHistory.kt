@@ -25,11 +25,15 @@ internal class GameHistory {
         val previous = last
         if (previous === position && lastMoves == moves) return position.line
         val board = position.board
-        val needed = minOf(board.halfMoveCounter, MAX_PLIES)
+        val needed = minOf(board.halfMoveCounter, MAX_REVERSIBLE_PLIES)
+        val known = previous?.line?.moves?.size ?: 0
+        // A lesson can start mid-game. If a longer suffix cannot be supplied by
+        // either input, prove just the new ply even without a complete prefix.
+        val incremental = known == needed - 1 ||
+            (known < needed && moves.size < needed && recent.size <= known + 1)
         val result = when {
             needed <= 0 -> null
-            previous != null && previous !== position && recent.lastOrNull() == previous.fen &&
-                (previous.line?.moves?.size ?: 0) == needed - 1 ->
+            incremental && previous != null && previous !== position && recent.lastOrNull() == previous.fen ->
                 extend(previous, position, moves.lastOrNull()) ?: reconstruct(position, moves, recent, needed)
             else -> reconstruct(position, moves, recent, needed)
         }
@@ -47,7 +51,7 @@ internal class GameHistory {
     private fun extend(
         previous: CheckedPosition, current: CheckedPosition, hint: String?,
     ): Trace? {
-        val move = transition(previous.board, current.board, hint) ?: return null
+        val move = transition(previous.board, current.board, hint, previous.legal) ?: return null
         val root = previous.line?.root ?: previous.fen
         val sequence = previous.line?.moves.orEmpty() + move
         return Trace(PlayedLine(root, sequence, current.fen), previous.board.history + current.board.zobristKey)
@@ -56,7 +60,8 @@ internal class GameHistory {
     private fun reconstruct(
         position: CheckedPosition, moves: List<String>, recent: List<String>, needed: Int,
     ): Trace? {
-        if (moves.size in needed..MAX_REPLAY) {
+        // A replay from the standard opening must reach the current move number.
+        if (moves.size in needed..MAX_REPLAY && moves.size + 2 == ply(position.board)) {
             val replay = Board()
             var root = replay.fen
             val first = moves.size - needed
@@ -89,11 +94,17 @@ internal class GameHistory {
         return Trace(PlayedLine(root, reversed.reversed(), position.fen), keys.reversed())
     }
 
-    private fun transition(from: Board, to: Board, hint: String?): String? {
+    private fun transition(
+        from: Board, to: Board, hint: String?, cached: Map<String, Move>? = null,
+    ): String? {
         if (from.halfMoveCounter + 1 != to.halfMoveCounter || from.sideToMove == to.sideToMove ||
             ply(from) + 1 != ply(to)) return null
-        val legal = from.legalMoves()
-        val suggested = hint?.let { uci -> legal.find { it.toString() == uci } }
+        val legal = cached?.values ?: from.legalMoves()
+        val suggested = when {
+            hint == null -> null
+            cached != null -> cached[hint]
+            else -> legal.find { it.toString() == hint }
+        }
         if (suggested != null && reaches(from, suggested, to)) return suggested.toString()
         // Only a reversible move is possible, so the source square has become
         // empty and the destination has become occupied. This also handles castling.
@@ -116,7 +127,6 @@ internal class GameHistory {
     private data class Trace(val line: PlayedLine, val keys: List<Long>)
 
     private companion object {
-        const val MAX_PLIES = 100
         const val MAX_REPLAY = 1024
     }
 }

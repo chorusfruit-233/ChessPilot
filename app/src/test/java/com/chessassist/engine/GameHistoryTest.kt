@@ -80,6 +80,39 @@ class GameHistoryTest {
         assertEquals(5, board.board.history.size)
     }
 
+    @Test fun fifthOccurrenceCanSpanMoreThanFiftyMovesWithoutEndingEarlier() {
+        // Each side takes both knights on a reversible 14-move route.
+        // The initial position returns every 28 plies, first reaching five at 112.
+        val white = "b1a3 a3c4 c4e3 e3g4 g1f3 f3d4 d4b3 g4e3 b3d4 d4f3 e3c4 c4a3 a3b1 f3g1"
+        val cycle = white.split(' ').flatMap { move ->
+            val mirror = move.map { if (it.isDigit()) '9' - (it - '0') else it }.joinToString("")
+            listOf(move, mirror)
+        }
+        val moves = List(4) { cycle }.flatten()
+        val fens = positions(moves)
+        val tracker = GameHistory()
+        fens.forEachIndexed { index, fen ->
+            val current = checked(fen)
+            tracker.record(current, emptyList(), fens.take(index))
+            if (index < moves.size) {
+                assertNull("premature draw at ply $index", current.automaticEnd("w"))
+                if (index == moves.size - 1) {
+                    val forecast = requireNotNull(current.project(moves.last()))
+                    assertEquals("REPETITION", forecast.automaticEnd("w")?.reason)
+                    assertEquals(moves, forecast.line?.moves)
+                }
+            } else {
+                assertEquals("REPETITION", current.automaticEnd("w")?.reason)
+                val replay = checked(fen)
+                assertEquals(moves, GameHistory().record(replay, moves, emptyList())?.moves)
+                assertEquals("REPETITION", replay.automaticEnd("w")?.reason)
+                val incomplete = checked(fen)
+                GameHistory().record(incomplete, emptyList(), fens.drop(1).dropLast(1))
+                assertNull(incomplete.automaticEnd("w"))
+            }
+        }
+    }
+
     @Test fun rejectsWrongSideAndMissingPromotionSuffixEvenIfTheSquaresMatch() {
         val board = checked("8/P7/6k1/8/8/8/8/4K3 w - - 0 1")
         assertFalse(board.accepts(BestMove("a7a8", null, 100)))

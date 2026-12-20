@@ -5,6 +5,9 @@ import com.github.bhlangonijr.chesslib.Board
 import com.github.bhlangonijr.chesslib.Piece
 import io.github.a1175815821.chesspilot.GameEnd
 
+/** Fifty moves allow a claim. The entire 75-move window matters for fivefold repetition. */
+internal const val MAX_REVERSIBLE_PLIES = 75 * 2
+
 /** Strict standard-chess inputs. Stockfish 19 exits on a malformed position. */
 internal object PositionRules {
     private val uci = Regex("[a-h][1-8][a-h][1-8][qrbn]?")
@@ -83,7 +86,7 @@ internal class CheckedPosition(val fen: String, val board: Board) {
         })
         legal.isEmpty() -> GameEnd("STALEMATE", "DRAW")
         board.deadMaterial() -> GameEnd("INSUFFICIENT_MATERIAL", "DRAW")
-        board.halfMoveCounter >= 150 -> GameEnd("SEVENTY_FIVE_MOVES", "DRAW")
+        board.halfMoveCounter >= MAX_REVERSIBLE_PLIES -> GameEnd("SEVENTY_FIVE_MOVES", "DRAW")
         board.history.size >= 17 && board.isRepetition(5) -> GameEnd("REPETITION", "DRAW")
         else -> null
     }
@@ -102,7 +105,7 @@ internal class CheckedPosition(val fen: String, val board: Board) {
         if (!next.doMove(move)) return null
         val forecast = CheckedPosition(next.fen, next)
         val previous = line
-        if (next.halfMoveCounter > 0 && (previous?.moves?.size ?: 0) < 100) {
+        if (next.halfMoveCounter > 0 && (previous?.moves?.size ?: 0) < MAX_REVERSIBLE_PLIES) {
             forecast.line = PlayedLine(previous?.root ?: fen, previous?.moves.orEmpty() + uci, forecast.fen)
         }
         return forecast

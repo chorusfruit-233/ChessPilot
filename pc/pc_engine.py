@@ -42,6 +42,7 @@ MOVE = re.compile(r"[a-h][1-8][a-h][1-8][qrbn]?")
 MAX_FRAME = 16384
 MAX_MOVETIME = 180000
 MAX_DEPTH = 128
+MAX_REVERSIBLE_PLIES = 75 * 2
 
 
 def log(msg):
@@ -172,7 +173,7 @@ def position_command(fen, root=None, moves=None):
     grammar, ply counters and bounds here before handing the line to Stockfish."""
     if root is None and moves is None:
         return "position fen " + fen
-    if not (valid_position(root) and isinstance(moves, list) and 1 <= len(moves) <= 100 and
+    if not (valid_position(root) and isinstance(moves, list) and 1 <= len(moves) <= MAX_REVERSIBLE_PLIES and
             all(valid_move(m) for m in moves)):
         return None
     start, current = root.split(), fen.split()

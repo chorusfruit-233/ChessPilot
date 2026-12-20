@@ -507,7 +507,7 @@ object EngineLoop {
             val recent = when {
                 newGame || legacyStart || previous.fen == null -> emptyList()
                 previous.fen == fen -> previous.recentFens
-                else -> (previous.recentFens + previous.fen).takeLast(100)
+                else -> (previous.recentFens + previous.fen).takeLast(MAX_REVERSIBLE_PLIES)
             }
             val sameBoard = !newGame && previous.fen == fen && previous.user == user
             pending = position.copy(
@@ -1081,7 +1081,7 @@ object EngineLoop {
                 }
                 // Five identical positions require at least 16 reversible
                 // plies. Verify the line before starting an engine in that case.
-                if (board.board.halfMoveCounter >= 16) {
+                if (board.board.halfMoveCounter in 16 until MAX_REVERSIBLE_PLIES) {
                     val remaining = settleRemaining(position, fen)
                     if (remaining > 0) {
                         changes.awaitChange(revision, remaining)

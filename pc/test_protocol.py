@@ -49,6 +49,14 @@ class ProtocolTests(unittest.TestCase):
         self.assertIsNone(pc.position_command(fen, OPENING + "\nstop", moves))
         self.assertIsNone(pc.position_command(fen.replace("4 3", "4 4"), OPENING, moves))
 
+    def test_verified_suffix_can_continue_after_the_fifty_move_claim(self):
+        cycle = ["g1f3", "g8f6", "f3g1", "f6g8"]
+        # Check the transport bound independently of the phone's end rules.
+        fen = OPENING.replace("0 1", "148 75")
+        self.assertIsNotNone(pc.position_command(fen, OPENING, cycle * 37))
+        over = OPENING.replace("0 1", "152 77")
+        self.assertIsNone(pc.position_command(over, OPENING, cycle * 38))
+
     def test_only_exact_matching_scores_reach_the_result(self):
         search = pc.Search(5, False, 1, None, None)
         search.consume("info depth 5 score cp 23 nodes 10 nps 1000 time 10 pv a2a3 h7h6")
