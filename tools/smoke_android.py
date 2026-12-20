@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the installed app and its own Stockfish with two synthetic boards.
+"""Exercise the installed app and its own Stockfish with synthetic board positions.
 
 Use a disposable emulator with ChessPilot's service running, local analysis
 selected and no Xposed pairing. No Duolingo installation or taps are needed.
@@ -12,9 +12,9 @@ import time
 import uuid
 
 
-def position(sock, game, color, fen):
+def position(sock, game, color, fen, moves=""):
     message = {"t": "position", "game": game, "user": color, "turn": fen.split()[1],
-               "fen": fen, "rendered": True}
+               "fen": fen, "moves": moves, "rendered": True}
     sock.sendall(json.dumps(message).encode("utf-8") + b"\n")
 
 
@@ -55,6 +55,25 @@ def exercise(sock, stream):
         if terminal.get("end") != "CHECKMATE" or terminal.get("outcome") != "WIN":
             raise RuntimeError(f"Incorrect game outcome: {terminal}")
         print(color, move, "CHECKMATE, WIN", flush=True)
+
+    # Four 28-ply knight circuits prove the fifth occurrence of the opening.
+    # This also exercises delivery of a line longer than the claimable 50 moves.
+    route = "b1a3 a3c4 c4e3 e3g4 g1f3 f3d4 d4b3 g4e3 b3d4 d4f3 e3c4 c4a3 a3b1 f3g1"
+    mirror = str.maketrans("12345678", "87654321")
+    cycle = [item for move in route.split() for item in (move, move.translate(mirror))]
+    opening = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 112 57"
+    for reason, fen, moves in (
+        ("STALEMATE", "7k/5Q2/6K1/8/8/8/8/8 b - - 4 3", ""),
+        ("INSUFFICIENT_MATERIAL", "4k3/8/8/8/8/8/8/2N1K3 b - - 0 1", ""),
+        ("SEVENTY_FIVE_MOVES", "4k3/8/8/8/8/8/8/R3K3 w - - 150 90", ""),
+        ("REPETITION", opening, " ".join(cycle * 4)),
+    ):
+        game = "smoke-" + uuid.uuid4().hex
+        position(sock, game, fen.split()[1], fen, moves)
+        result = receive(sock, stream, game, "game_end", fen)
+        if (result.get("end"), result.get("outcome")) != (reason, "DRAW"):
+            raise RuntimeError(f"Incorrect game outcome: {result}")
+        print(reason, "DRAW", flush=True)
 
 
 def main():
