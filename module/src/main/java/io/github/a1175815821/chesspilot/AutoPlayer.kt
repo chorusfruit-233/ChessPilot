@@ -236,8 +236,8 @@ class AutoPlayer internal constructor(
                 }
             }
         } catch (e: Exception) {
-            if (checksLeft == 1) MainHook.log("autoplay: native promotion unavailable: $e")
-            waiting = true
+            waiting = pendingPromotion.get() === pending
+            if (!waiting || checksLeft == 1) MainHook.log("autoplay: native promotion unavailable: $e")
         }
         if (waiting && checksLeft > 1 && pendingPromotion.get() === pending) {
             // The board queues its Rive inputs after the model accepts the

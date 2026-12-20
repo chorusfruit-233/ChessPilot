@@ -22,13 +22,17 @@ class PromotionPickerTest {
 
     class Controller(val state: BoardState) {
         val calls = mutableListOf<Any>()
+        var failReset = false
+        var failChoice = false
 
         fun preview(move: Move, userMove: Boolean) = calls.add(move.uci to userMove)
         fun choose(rank: Int?, file: Int?, piece: Int?) {
+            check(!failChoice)
             calls.add(listOf(rank, file, piece))
         }
         fun reset() {
             calls.add("reset")
+            check(!failReset)
         }
     }
 
@@ -66,6 +70,20 @@ class PromotionPickerTest {
         assertFalse(picker.matchesPreview(Move("c7b8q"), "a7b8n"))
         assertFalse(picker.matchesPreview(Move("e2e4"), "e2e4q"))
         assertFalse(picker.canPrepare(state, "e2e4q"))
+    }
+
+    @Test fun menuCompletionFollowsAnAcceptedChoiceEvenIfTheInputResetThrows() {
+        val controller = Controller(BoardState(emptyList()))
+        fun select() = runCatching {
+            picker.select(controller, "b2a1n", flipped = true) { controller.calls.add(it) }
+        }.exceptionOrNull()
+        controller.failChoice = true
+        assertTrue(select() is java.lang.reflect.InvocationTargetException)
+        assertTrue(controller.calls.isEmpty())
+        controller.failChoice = false
+        controller.failReset = true
+        assertTrue(select() is java.lang.reflect.InvocationTargetException)
+        assertEquals(listOf(listOf(8, 8, 18), "reset", 18), controller.calls)
     }
 
     @Test fun sendsExactPieceValuesThenResetsNativeInput() {
