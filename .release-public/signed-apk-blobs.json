@@ -1,0 +1,87 @@
+{
+  "name": "ChessPilot-0.7.0-arm64-v8a-TEST.apk",
+  "sha256": "895a0f33ccc83ce758be4f64a583310f050bb360a685c96704cf7193974cc67a",
+  "size": 80206309,
+  "chunks": [
+    {
+      "sha": "cc0dcf973913d8af69ac76c40e9af00487f4ed9e",
+      "size": 4194304
+    },
+    {
+      "sha": "bcb2680b4eff9c6f32ac88a6cb73c09f65a76194",
+      "size": 4194304
+    },
+    {
+      "sha": "41a08cb05d7c2c3e12a4b4e6318bc7c1a9ab3411",
+      "size": 4194304
+    },
+    {
+      "sha": "37604a9db1815b650946530baff9d1e19c71e507",
+      "size": 4194304
+    },
+    {
+      "sha": "717204b6e535b7a3885091bc88e4c9cd6ef84133",
+      "size": 4194304
+    },
+    {
+      "sha": "8ea01d675281b1f7075890fb574717fa7efa0d36",
+      "size": 4194304
+    },
+    {
+      "sha": "9bd8ebce77cb9f37f4c310d0b48fb9301b55ffc0",
+      "size": 4194304
+    },
+    {
+      "sha": "fcd304a03bd6f558269e8b6e73abdfa224b767ad",
+      "size": 4194304
+    },
+    {
+      "sha": "4e9956e70a854b417047551a0bc1e2fa08bc97fa",
+      "size": 4194304
+    },
+    {
+      "sha": "68dc86a5f705bbe139c0e70e395799949aacb9b9",
+      "size": 4194304
+    },
+    {
+      "sha": "45ec084dba52aa9b41ccba6138bceb7a6abd464f",
+      "size": 4194304
+    },
+    {
+      "sha": "633a124cf84f5def9f133c9aee3fd701c504b051",
+      "size": 4194304
+    },
+    {
+      "sha": "5c215cb9200fc10bb3b10899ed19b081acf6759f",
+      "size": 4194304
+    },
+    {
+      "sha": "98582a4669be29091f40925fc0a089ae9794c119",
+      "size": 4194304
+    },
+    {
+      "sha": "9eef3e7a81ca1a3dd3e6e6abea34afd97304f3ef",
+      "size": 4194304
+    },
+    {
+      "sha": "f6600980e8c0a801944e09c33adc935764308b7e",
+      "size": 4194304
+    },
+    {
+      "sha": "611d14b84b4404b077e2f9f682340b1bac125867",
+      "size": 4194304
+    },
+    {
+      "sha": "fa8b5cd38f1376856bf40e7f266d9729e90aee04",
+      "size": 4194304
+    },
+    {
+      "sha": "c733cb662590cc6957d89cfc152e737a2aaf0914",
+      "size": 4194304
+    },
+    {
+      "sha": "56be18c23adae83b3d26c1e3b5b958e6b0cf2b9c",
+      "size": 514533
+    }
+  ]
+}
