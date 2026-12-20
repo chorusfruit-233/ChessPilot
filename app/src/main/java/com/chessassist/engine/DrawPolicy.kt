@@ -18,15 +18,7 @@ internal object DrawPolicy {
             (ChessMath.userWinRate01(move.scoreCp, turn, user) ?: 0.0) >= ChessMath.EVEN_MIN
         if (!competitive(best)) return best
 
-        // No clock pair in untimed games. In PvP include thinking time since the
-        // snapshot, and never assume a lead on an unknown clock or a reconnect.
-        fun lead(): Long {
-            if (clocks == null) return Long.MAX_VALUE
-            val elapsed = now() - clocks.sampledAtMs
-            if (clocks.sampledAtMs < 0 || elapsed < 0 || clocks.whiteMs <= 0 || clocks.blackMs <= 0) return 0
-            val diff = clocks.whiteMs - clocks.blackMs
-            return (if (user == "w") diff else -diff) - elapsed
-        }
+        fun lead() = timeLead(user, clocks, now)
         if (lead() <= 0) return best
         val alternatives = try {
             val current = position?.takeIf { it.fen == fen } ?: run {
@@ -53,6 +45,18 @@ internal object DrawPolicy {
         // reply, trade a draw for a losing line, or spend a lead we no longer have.
         if (alternative.uci !in alternatives || !competitive(alternative) || lead() <= 0) return best
         return alternative
+    }
+
+    // Untimed games have no clock pair. For PvP subtract time spent thinking
+    // since the sample and never assume a lead on an unavailable clock.
+    fun timeLead(user: String?, clocks: MatchClocks?, now: () -> Long): Long {
+        if (user == null) return 0
+        if (clocks == null) return Long.MAX_VALUE
+        val elapsed = now() - clocks.sampledAtMs
+        if (clocks.sampledAtMs < 0 || elapsed < 0 || clocks.whiteMs <= 0 || clocks.blackMs <= 0) return 0
+        val difference = clocks.whiteMs - clocks.blackMs
+        val lead = if (user == "w") difference else -difference
+        return if (lead > elapsed) lead - elapsed else 0
     }
 
     private fun Board.drawRisk(move: Move): Boolean {

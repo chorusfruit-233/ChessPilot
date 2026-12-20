@@ -122,7 +122,7 @@ object EngineLoop {
     private val pendingLock = Any()
     private val retiredGames = LinkedHashSet<String>()
     private var analysis: Analysis? = null
-    private class Analysis(val engine: EngineClient, val speculative: Boolean) {
+    private class Analysis(val engine: EngineClient, val speculative: Boolean, val alternative: Boolean) {
         val cancelled = AtomicBoolean()
         fun cancel() {
             cancelled.set(true)
@@ -537,8 +537,10 @@ object EngineLoop {
                     null
                 }
             } else {
-                if (!sameBoard) {
-                    analysis?.cancel()
+                // A new sample can invalidate an optional search even when the
+                // position is unchanged. Do not interrupt the main evaluation.
+                analysis?.let {
+                    if (!sameBoard || it.alternative && !pending.hasTimeLead()) it.cancel()
                 }
                 null
             }
@@ -772,9 +774,10 @@ object EngineLoop {
         position: Position, board: CheckedPosition, engine: EngineClient, gen: Long, budget: Long,
         depth: Int = 0, allowed: List<String> = emptyList(),
     ): BestMove? {
-        val request = Analysis(engine, speculative = board.fen != position.fen)
+        val request = Analysis(engine, speculative = board.fen != position.fen, alternative = allowed.isNotEmpty())
         synchronized(pendingLock) {
             if (gen != workerGen || !isPlayable(position) || client !== engine) return null
+            if (request.alternative && !request.speculative && !pending.hasTimeLead()) return null
             if (request.speculative && (!BridgeSettings.ponderEnabled ||
                     ponderSession?.limits != BridgeSettings.ponderLimits)) return null
             analysis = request
@@ -793,14 +796,13 @@ object EngineLoop {
     private fun preferContinuation(
         position: Position, board: CheckedPosition, best: BestMove, generation: Long, prepared: BestMove? = null,
     ): BestMove {
-        val snapshot = pending
         val speculative = board.fen != position.fen
         if (!isPlayable(position) || generation != workerGen) return best
-        val chosen = DrawPolicy.choose(
-            board.fen, snapshot.moves, position.user, snapshot.clocks, best,
+        return DrawPolicy.choose(
+            board.fen, position.moves, position.user, position.clocks, best,
             // Never infer a lead from time the opponent might be using.
             // Check the live clocks again on the actual position.
-            now = { if (speculative) snapshot.clocks?.sampledAtMs ?: 0L else android.os.SystemClock.elapsedRealtime() },
+            now = { if (speculative) position.clocks?.sampledAtMs ?: 0L else android.os.SystemClock.elapsedRealtime() },
             position = board, prepared = prepared?.takeIf(board::accepts),
         ) { allowed, budget ->
             val engine = client?.takeIf { it.isRunning() } ?: return@choose null
@@ -811,41 +813,88 @@ object EngineLoop {
                 null
             }
         }
-        if (!speculative && chosen !== best && isPlayable(position)) note("避和 ${best.uci} → ${chosen.uci}")
-        return chosen
     }
 
-    /** Publish the final choice and use its predicted reply for the next ponder round. */
-    private fun publishBest(position: Position, fen: String, stm: String?, best: BestMove, ponderHit: Boolean) {
-        val user = position.user
-        synchronized(pendingLock) {
-            if (!isPlayable(position)) return
-            val autoplay = BridgeSettings.autoPlayEnabled && user != null && user == stm
-            analysedAtNs = position.firstSeenNs
-            autoDispatched = autoplay
-            lastBestMove = best.uci
-            lastBestMoveAt = System.currentTimeMillis()
-            lastScoreCp = best.scoreCp
-            lastScoreStm = stm
-            lastScoreUser = user
-            lastDepth = best.depth
-            lastStats = best.stats
-            lastResponseMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - position.firstSeenNs).coerceAtLeast(0)
-            lastPonderMove = best.ponder
-            lastResultFromPonder = ponderHit
-            lastError = null
-            val wr = ChessMath.formatWinRate(best.scoreCp, stm, user)
-            val ponderNote = if (best.ponder != null) "，ponder ${best.ponder}" else ""
-            note("推荐 ${best.uci}（深度 ${best.depth}，$wr$ponderNote）· 响应 $lastResponseMs ms")
-            if (ponderHit) note("极限思考${lastPonderHit.orEmpty()}，复用预计算结果")
-            BridgeServer.pushBestmove(
-                best.uci, fen, autoplay, BridgeSettings.autoPlayDelayMs, ponderHit, position.gameId,
-            )
-            OverlayManager.showBestMove(
-                best.uci, fen, best.scoreCp, autoplay, user,
-                best.depth, ponderHit = ponderHit,
-            )
+    private fun Position.hasTimeLead(): Boolean =
+        DrawPolicy.timeLead(user, clocks) { android.os.SystemClock.elapsedRealtime() } > 0
+
+    /** A FEN can arrive before the move list and clocks. Keep a legal main
+     * result, but decide whether to avoid a draw against the newest evidence.
+     * Only the final validation and dispatch hold the snapshot lock. */
+    private fun deliver(
+        position: Position, board: CheckedPosition, history: GameHistory, best: BestMove, gen: Long,
+        engine: EngineClient? = null, session: PonderSession? = null,
+    ) {
+        val continuation = session?.continuation
+        var alternative = continuation
+        // Allow one in-place correction during the optional search. If the
+        // history keeps changing, yield to the worker's normal board checks.
+        repeat(2) { attempt ->
+            val latest = synchronized(pendingLock) {
+                if (gen != workerGen || !isPlayable(position)) return
+                pending
+            }
+            if (latest.moves != position.moves || attempt > 0) {
+                history.record(board, latest.moves, latest.recentFens)
+                if (board.automaticEnd(latest.user) != null) return
+            }
+            val candidate = preferContinuation(latest, board, best, gen, alternative)
+            synchronized(pendingLock) {
+                if (gen != workerGen || !isPlayable(position)) return
+                if (pending.moves != latest.moves) {
+                    if (candidate !== best) alternative = candidate
+                    return@repeat
+                }
+                val chosen = if (candidate !== best && pending.hasTimeLead()) candidate else best
+                if (session == null) {
+                    if (client !== engine) return
+                } else {
+                    if (ponderSession !== session || !BridgeSettings.ponderEnabled ||
+                        session.limits != BridgeSettings.ponderLimits || !session.matches(board.fen, pending.moves)) return
+                    ponderSession = null
+                    session.cancel()
+                    lastPonderHit = if (chosen === best) {
+                        "命中 ${session.prediction} → ${chosen.uci} · 深度${chosen.depth}"
+                    } else "命中 ${session.prediction}，避和改走 ${chosen.uci}"
+                }
+                if (chosen !== best) note("避和 ${best.uci} → ${chosen.uci}")
+                val hit = session != null && (chosen === best || chosen === continuation)
+                publishBestLocked(pending, chosen, ponderHit = hit)
+                return
+            }
         }
+    }
+
+    /** Caller holds pendingLock, so the next snapshot cannot overtake this command. */
+    private fun publishBestLocked(position: Position, best: BestMove, ponderHit: Boolean) {
+        val fen = requireNotNull(position.fen)
+        val stm = position.turn
+        val user = position.user
+        val autoplay = BridgeSettings.autoPlayEnabled && user != null && user == stm
+        analysedAtNs = position.firstSeenNs
+        autoDispatched = autoplay
+        lastBestMove = best.uci
+        lastBestMoveAt = System.currentTimeMillis()
+        lastScoreCp = best.scoreCp
+        lastScoreStm = stm
+        lastScoreUser = user
+        lastDepth = best.depth
+        lastStats = best.stats
+        lastResponseMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - position.firstSeenNs).coerceAtLeast(0)
+        lastPonderMove = best.ponder
+        lastResultFromPonder = ponderHit
+        lastError = null
+        val wr = ChessMath.formatWinRate(best.scoreCp, stm, user)
+        val ponderNote = if (best.ponder != null) "，ponder ${best.ponder}" else ""
+        note("推荐 ${best.uci}（深度 ${best.depth}，$wr$ponderNote）· 响应 $lastResponseMs ms")
+        if (ponderHit) note("极限思考${lastPonderHit.orEmpty()}，复用预计算结果")
+        BridgeServer.pushBestmove(
+            best.uci, fen, autoplay, BridgeSettings.autoPlayDelayMs, ponderHit, position.gameId,
+        )
+        OverlayManager.showBestMove(
+            best.uci, fen, best.scoreCp, autoplay, user,
+            best.depth, ponderHit = ponderHit,
+        )
     }
 
     /** Second banner line while waiting: keep the last conclusion visible. */
@@ -1171,22 +1220,7 @@ object EngineLoop {
                             ensurePonderStopped(gen)
                             continue
                         }
-                        val continuation = session.continuation
-                        val chosen = preferContinuation(position, board, handoff.best, gen, continuation)
-                        synchronized(pendingLock) {
-                            if (!isStale() && isPlayable(position) && ponderSession === session &&
-                                BridgeSettings.ponderEnabled && session.limits == BridgeSettings.ponderLimits &&
-                                session.matches(fen, pending.moves)
-                            ) {
-                                ponderSession = null
-                                session.cancel()
-                                lastPonderHit = if (chosen === handoff.best) {
-                                    "命中 ${session.prediction} → ${chosen.uci} · 深度${chosen.depth}"
-                                } else "命中 ${session.prediction}，避和改走 ${chosen.uci}"
-                                publishBest(position, fen, stm, chosen,
-                                    ponderHit = chosen === handoff.best || chosen === continuation)
-                            }
-                        }
+                        deliver(position, board, history, handoff.best, gen, session = session)
                         continue
                     }
                     null -> Unit
@@ -1211,12 +1245,7 @@ object EngineLoop {
                             "for ${mt}ms budget (uci=${best.uci})")
                         note("分析深度异常：${mt}ms 只搜到深度${best.depth}（${best.uci}），结果仍采用")
                     }
-                    val chosen = preferContinuation(position, board, best, gen)
-                    synchronized(pendingLock) {
-                        if (!isStale() && isPlayable(position) && client === engine) {
-                            publishBest(position, fen, stm, chosen, ponderHit = false)
-                        }
-                    }
+                    deliver(position, board, history, best, gen, engine = engine)
                 } else if (engine is RemoteEngineClient) {
                     synchronized(pendingLock) {
                         if (client === engine && !isStale()) {

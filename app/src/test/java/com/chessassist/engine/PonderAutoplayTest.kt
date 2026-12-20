@@ -86,6 +86,15 @@ class PonderAutoplayTest {
         error("unreachable")
     }
 
+    private fun waitForGameEnd(): JSONObject {
+        val deadline = System.nanoTime() + 2_000_000_000L
+        while (System.nanoTime() < deadline) {
+            commands().firstOrNull { it.optString("t") == "game_end" }?.let { return it }
+            Thread.sleep(10)
+        }
+        error("No terminal command; events=${EngineLoop.recentEvents()}")
+    }
+
     private fun commands(): List<JSONObject> = synchronized(get<Any>(BridgeServer, "sendLock")) {
         get<ArrayDeque<JSONObject>>(BridgeServer, "pendingQueue").toList()
     }
@@ -486,14 +495,8 @@ class PonderAutoplayTest {
         val mate = "7k/6Q1/6K1/8/8/8/8/8 b - - 1 32"
         EngineLoop.onPosition(mate, "w", "b", emptyList(), "engine-terminal")
         startWorker()
-        val deadline = System.nanoTime() + 2_000_000_000L
-        var end = commands().firstOrNull { it.optString("t") == "game_end" }
-        while (end == null && System.nanoTime() < deadline) {
-            Thread.sleep(10)
-            end = commands().firstOrNull { it.optString("t") == "game_end" }
-        }
-        assertNotNull(end)
-        assertEquals("CHECKMATE", end!!.getString("end"))
+        val end = waitForGameEnd()
+        assertEquals("CHECKMATE", end.getString("end"))
         assertEquals("engine-terminal", end.getString("game"))
         assertEquals(mate, end.getString("fen"))
         assertEquals("WIN", end.getString("outcome"))
@@ -548,6 +551,62 @@ class PonderAutoplayTest {
         assertEquals(-1, get<JSONObject>(BridgeClient, "lastSnapshot").getInt("clockAt"))
     }
 
+    @Test fun moveHistoryArrivingDuringSearchChangesTheDecisionWithoutRepeatingTheMainSearch() {
+        main.analysisResult = BestMove("f6g8", null, 0)
+        main.alternative = BestMove("e7e5", null, 20)
+        main.onAnalyse = { if (main.analyses.get() == 1) deliverCycle(9000) }
+        EngineLoop.onPosition(cycleFen, "b", "b", emptyList(), rendered = true)
+        startWorker()
+        assertEquals("e7e5", waitForCommand().getString("move"))
+        assertEquals(2, main.analyses.get())
+        assertTrue("e7e5" in main.restricted)
+    }
+
+    @Test fun aNewClockSampleCanVetoTheAlternativeWhileItIsBeingCalculated() {
+        main.analysisResult = BestMove("f6g8", null, 0)
+        main.alternative = BestMove("e7e5", null, 20)
+        main.onAnalyse = { if (main.analyses.get() == 2) deliverCycle(4000) }
+        deliverCycle(9000)
+        startWorker()
+        assertEquals("f6g8", waitForCommand().getString("move"))
+        assertEquals(2, main.analyses.get())
+        assertTrue(main.currentFlag?.get() == true)
+    }
+
+    @Test fun lateFivefoldEvidencePreventsEvenATransientMoveCommand() {
+        val fen = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 16 9"
+        val repeated = List(4) { cycle + "f6g8" }.flatten()
+        main.analysisResult = BestMove("b1a3", null, 0, 18)
+        main.onAnalyse = { EngineLoop.onPosition(fen, "w", "w", repeated, "late") }
+        EngineLoop.onPosition(fen, "w", "w", emptyList(), "late", rendered = true)
+        startWorker()
+        assertEquals("REPETITION", waitForGameEnd().getString("end"))
+        assertEquals(1, main.analyses.get())
+        // The terminal event also purges queued moves. Check publication before the purge.
+        assertFalse(EngineLoop.recentEvents().takeLast(2).any { "推荐 b1a3" in it })
+    }
+
+    @Test fun historyCompletedDuringAlternativeSearchCanStillEndTheGame() {
+        val repeated = List(4) { cycle + "f6g8" }.flatten()
+        val board = com.github.bhlangonijr.chesslib.Board()
+        // Only the last circuit is visible initially. It is enough to consider
+        // avoiding the next repeat but not enough to prove an automatic draw.
+        for ((ply, uci) in repeated.withIndex()) {
+            assertTrue(board.doMove(board.legalMoves().first { it.toString() == uci }))
+            if (ply >= 11) EngineLoop.onPosition(board.fen, "w", "w", emptyList(), "partial", rendered = true)
+        }
+        main.analysisResult = BestMove("g1f3", null, 0, 18)
+        main.alternative = BestMove("e2e4", null, 5, 16)
+        main.onAnalyse = {
+            if (main.analyses.get() == 2) EngineLoop.onPosition(board.fen, "w", "w", repeated, "partial")
+        }
+        startWorker()
+        assertEquals("REPETITION", waitForGameEnd().getString("end"))
+        assertEquals(2, main.analyses.get())
+        assertTrue("e2e4" in main.restricted)
+        assertFalse(EngineLoop.recentEvents().takeLast(2).any { "推荐 e2e4" in it })
+    }
+
     @Test fun timedBlackAvoidsRepetitionInNormalAutoplay() {
         main.analysisResult = BestMove("f6g8", null, 0)
         main.alternative = BestMove("d7d5", null, 20)
@@ -569,13 +628,20 @@ class PonderAutoplayTest {
         assertEquals(1, main.analyses.get())
     }
 
+    @Test fun clockCorrectionDuringAPonderHitRetainsThePreparedMoveAndSource() {
+        blackCycleSession()
+        main.onAnalyse = { deliverCycle(4000) }
+        deliverCycle(9000)
+        startWorker()
+        val command = waitForCommand()
+        assertEquals("f6g8", command.getString("move"))
+        assertEquals("ponder", command.getString("source"))
+        assertTrue(main.currentFlag?.get() == true)
+        assertEquals(1, main.analyses.get())
+    }
+
     @Test fun preparedReplyGetsTheSameDrawCheckBeforeAutoplay() {
-        val before = "rnbqkb1r/pppppppp/5n2/8/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 2 2"
-        val session = PonderSession(before, "f3g1", cycle.dropLast(1),
-            startedAtNanos = System.nanoTime() - 1_000_000_000L)
-        session.complete(BestMove("f6g8", null, 0, 18, positionFen = cycleFen))
-        set(EngineLoop, "ponderSession", session)
-        main.alternative = BestMove("e7e5", "g1f3", 10)
+        blackCycleSession()
         deliverCycle(9000)
         startWorker()
         val command = waitForCommand()
@@ -585,7 +651,7 @@ class PonderAutoplayTest {
         assertTrue("e7e5" in main.restricted)
     }
 
-    private fun startBlackAlternative(): PonderSession {
+    private fun blackCycleSession(): PonderSession {
         val before = "rnbqkb1r/pppppppp/5n2/8/8/5N2/PPPPPPPP/RNBQKB1R w KQkq - 2 2"
         val session = PonderSession(before, "f3g1", cycle.dropLast(1),
             startedAtNanos = System.nanoTime() - 1_000_000_000L)
@@ -593,7 +659,12 @@ class PonderAutoplayTest {
         set(EngineLoop, "ponderSession", session)
         set(EngineLoop, "lastPonderMove", "f3g1")
         main.alternative = BestMove("e7e5", "g1f3", 10, 16, positionFen = cycleFen)
-        EngineLoop.onPosition(before, "b", "w", cycle.dropLast(1), rendered = true)
+        return session
+    }
+
+    private fun startBlackAlternative(): PonderSession {
+        val session = blackCycleSession()
+        EngineLoop.onPosition(session.fen, "b", "w", cycle.dropLast(1), rendered = true)
         startWorker()
         return session
     }
